@@ -711,7 +711,7 @@ fn npm_installs_the_archived_binary_and_the_launcher_starts_only_a_fitting_one()
 }
 
 #[test]
-#[trace("FR-214-AC-4", "FR-214-AC-8", "FR-214-AC-16")]
+#[trace("FR-214-AC-4", "FR-214-AC-8", "FR-214-AC-16", "FR-214-AC-17")]
 fn a_catalog_travels_beside_the_binary_and_the_small_download_has_none() -> TestResult {
     let fixture = Fixture::new()?;
     let catalog = fixture.path("catalog");
@@ -729,10 +729,19 @@ fn a_catalog_travels_beside_the_binary_and_the_small_download_has_none() -> Test
     assert_eq!(refused(), Some(Code::Inputs));
     fs::remove_file(catalog.join("alias"))?;
     assert_eq!(files(&output)?, 0);
+    let module = catalog.join("spec-modules/spec-artifacts-iso");
+    fs::create_dir_all(&module)?;
+    fs::write(module.join(".complete"), "")?;
+    fs::write(module.join("manifest.yaml"), "name: iso")?;
 
     let record = archive(&repository, &binary, Some(&catalog), &output)?;
-    let names: Vec<_> = record.catalog.iter().map(|file| &*file.file).collect();
-    assert_eq!(names, ["ix-index.json", "packages/flow.tar"]);
+    let carried = [
+        "ix-index.json",
+        "packages/flow.tar",
+        "spec-modules/spec-artifacts-iso/.complete",
+        "spec-modules/spec-artifacts-iso/manifest.yaml",
+    ];
+    assert!(record.catalog.iter().map(|file| &*file.file).eq(carried));
     let target = &record.target;
     let standard_name = format!("ix-standard-1.0.0-{target}.tar.gz");
     assert_eq!(record.archive.file, standard_name);
@@ -740,8 +749,10 @@ fn a_catalog_travels_beside_the_binary_and_the_small_download_has_none() -> Test
     install(&output, &fixture.path("root"))?;
     assemble(&repository, &output, PREVIOUS)?;
     let installed = fixture.path("root/bin/ix").canonicalize()?;
-    let beside = installed.with_file_name("ix-catalog");
-    assert_eq!(fs::read(beside.join("packages/flow.tar"))?, b"package");
+    for name in carried {
+        let beside = installed.with_file_name("ix-catalog").join(name);
+        assert_eq!(fs::read(beside)?, fs::read(catalog.join(name))?);
+    }
     let platform = fs::read_dir(&output)?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
@@ -752,7 +763,7 @@ fn a_catalog_travels_beside_the_binary_and_the_small_download_has_none() -> Test
         .ok_or("a platform package")?;
     let listed = Command::new("tar").arg("-tzf").arg(platform).output()?;
     let listed = String::from_utf8(listed.stdout)?;
-    for name in ["ix-index.json", "packages/flow.tar"] {
+    for name in carried {
         assert!(listed.contains(&format!("package/bin/ix-catalog/{name}")));
     }
 

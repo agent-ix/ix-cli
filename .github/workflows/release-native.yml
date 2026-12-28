@@ -50,6 +50,8 @@ jobs:
         with:
           name: catalog
           path: dist/catalog/
+          # The specification modules are carried as Quoin installs them.
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
 

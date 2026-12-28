@@ -37,6 +37,41 @@ nothing. `ix link` ignores the setting, and a lock that contains linked content
 still needs an approval, because a directory can claim any name and version. A
 malformed value is refused when an install reads the setting.
 
+### Specification modules
+
+Quire validates against specification modules, which hold the document types and
+their schemas. They are data and no `ix` modules. A `quire` that finds none starts
+`quoin module ensure-defaults` with the `quoin` on `PATH`, which installs the default
+ones from the network. The set has its `quoin` only behind `ix quoin`, and a machine
+can be offline. The standard download therefore carries, in
+`ix-catalog/spec-modules`, the default specification modules of the Quoin in the set,
+one directory for each. The host never copies them to the configuration of Quoin.
+The small download carries none.
+
+Quire has no specification module of the operator when both of these hold:
+
+- `IX_FILAMENT_MODULES_PATH` and `IX_SCHEMA_PATH` are unset or empty.
+- No specification module is installed in `filament/modules` of `IX_HOME`, or of
+  `~/.ix` without that variable.
+
+When the host starts the program of `agent-ix/quire` in that state, it shall supply
+one of these:
+
+- If the distribution carries specification modules, then the host sets
+  `IX_FILAMENT_MODULES_PATH` to their directory.
+- If it carries none and `agent-ix/quoin` is active, then the host puts the directory
+  of that module's program first in `PATH`. It checks the receipt of Quoin as for a
+  start of `ix quoin` and holds the artifact until Quire exits. If the check fails or
+  the release of Quoin is blocked, then `PATH` stays unchanged.
+
+The modules of the operator therefore always win, and after the first installation
+Quire reads the installed ones. The host does neither for another module, or for an
+`agent-ix/quire` that receives no variables under
+[FR-201](../optional/FR-201-tool-module-environment.md). `IX_OFFICIAL_CATALOG` does
+not change this rule, because no catalog is read.
+
+### Update, rollback and removal
+
 The set updates and rolls back as one through its receipts.
 
 A bundle stands for its exact set. When the operator removes a member, the plan
@@ -61,8 +96,11 @@ in.
 | FR-187-AC-2 | The unattended setting approves no catalog release. An install that names the exact release in the setting and has no other approval is refused and changes no state. Malformed values are refused. A linked directory with the same name and version still needs an approval. | Test |
 | FR-187-AC-3 | One `ix uninstall` of a member removes it with the bundle and leaves the other members active. A later update does not restore it. Set update and rollback act on all members together. | Test |
 | FR-187-AC-4 | A standalone `quoin` or `quire` is reported and left unchanged. | Test |
+| FR-187-AC-5 | After an offline setup from the standard download, with no `quoin` on `PATH` and no specification module installed, `ix quire validate` of a valid requirement exits 0 and installs no specification module. The program of `agent-ix/quire` receives the carried directory in `IX_FILAMENT_MODULES_PATH`. It receives the operator's value when `IX_FILAMENT_MODULES_PATH` or `IX_SCHEMA_PATH` is set, and no value when a specification module is installed or the distribution carries none. Another module never receives the carried directory. | Test |
+| FR-187-AC-6 | After a setup from a distribution without specification modules, with none installed, `ix quire validate` finds the `quoin` of the set before another one on `PATH`, installs the default specification modules with it and exits 0. The next run uses the installed ones. Without an active `agent-ix/quoin`, or for another module, `PATH` stays unchanged. | Test |
 
 ## Dependencies
 
 - [FR-186](./FR-186-official-catalog.md) supplies the catalog that lists the bundle.
+- [FR-201](../optional/FR-201-tool-module-environment.md) lists the variables of the Quire module.
 - [FR-060](../modules/FR-060-scoped-module-receipts.md) sets what an approval of a catalog plan covers.

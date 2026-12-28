@@ -39,7 +39,9 @@ other fetch, validation or cache failure is reported as
 A distribution can carry a bundled catalog: the directory `ix-catalog` beside the
 `ix` executable, with an `ix-index.json` of the publisher `agent-ix` and the
 packages at the locations that the index names. It is a copy of a part of the
-official catalog. No setting names another directory. The host shall use it for
+official catalog. It can also hold the
+[specification modules](./FR-187-starter-bundle.md#specification-modules) of the
+starter set, which are no part of the catalog. No setting names another directory. The host shall use it for
 the `official` source only when no snapshot is cached and the host is offline,
 the index is not published, or the fetch fails or times out. Search rows then
 have the origin `bundled`. A module that is installed from it has the source

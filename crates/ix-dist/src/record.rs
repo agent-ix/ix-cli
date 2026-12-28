@@ -19,6 +19,9 @@ pub(crate) const CATALOG: &str = "ix-catalog";
 /// Index of a catalog, without which `ix` ignores the directory.
 pub(crate) const INDEX: &str = "ix-index.json";
 
+/// Directory of the catalog where `ix` finds the modules that Quire validates against (FR-187).
+pub(crate) const SPECIFICATIONS: &str = "spec-modules";
+
 /// One platform in Rust's and npm's terms.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Platform {
@@ -74,6 +77,11 @@ impl Platform {
             .into_iter()
             .find(|platform| platform.os == OS && platform.arch == ARCH)
             .ok_or_else(|| Error::new(Code::Platform, format!("{OS}/{ARCH} has no candidate")))
+    }
+
+    /// The platform as a module release names it.
+    pub(crate) fn module_platform(self) -> String {
+        format!("{}/{}", self.os, self.arch)
     }
 
     pub(crate) fn of(record: &Record) -> Result<Self> {
@@ -193,27 +201,29 @@ impl Record {
         if digest(&archive) != self.archive.sha256 {
             return Err(changed());
         }
-        let member = |name: &str, sha256: &str| {
-            let bytes = unpack(&archive, name)
-                .map_err(Error::storage(&path))?
-                .ok_or_else(changed)?;
-            if digest(&bytes) == sha256 {
-                Ok(bytes)
-            } else {
-                Err(changed())
-            }
-        };
-        let binary = member(BINARY, &self.binary_sha256)?;
-        let catalog = self
+        // A record is read from disk, so its names must stay within the catalog.
+        if !self.catalog.iter().all(|file| within(&file.file)) {
+            return Err(changed());
+        }
+        let beside: Vec<_> = self
             .catalog
             .iter()
-            .map(|file| {
-                // A record is read from disk, so its names must stay within the catalog.
-                if !within(&file.file) {
-                    return Err(changed());
-                }
-                let name = format!("{CATALOG}/{}", file.file);
-                let bytes = member(&name, &file.sha256)?;
+            .map(|file| (format!("{CATALOG}/{}", file.file), &file.sha256))
+            .collect();
+        let names = beside.iter().map(|(name, _)| name.as_str());
+        let wanted = names.chain([BINARY]).collect();
+        let mut members = unpack(&archive, &wanted).map_err(Error::storage(&path))?;
+        let mut member = |name: &str, sha256: &str| {
+            members
+                .remove(name)
+                .filter(|bytes| digest(bytes) == sha256)
+                .ok_or_else(changed)
+        };
+        let binary = member(BINARY, &self.binary_sha256)?;
+        let catalog = beside
+            .into_iter()
+            .map(|(name, sha256)| {
+                let bytes = member(&name, sha256)?;
                 Ok((name, bytes))
             })
             .collect::<Result<_>>()?;

@@ -14,7 +14,7 @@ use serde::Deserialize;
 use crate::record::{BINARY, CATALOG, INDEX, Platform, stem};
 use crate::{
     Artifact, Code, Error, Inputs, Inventory, MAX_ARCHIVE_MEMBER, OptionalModule, Record, Result,
-    digest, pack, publish, read, read_bounded,
+    digest, output, pack, publish, read, read_bounded,
 };
 
 /// The `version --json` report. A later binary may add members.
@@ -30,14 +30,14 @@ pub(crate) struct Identity {
 /// Runs a binary without operator settings or modules.
 fn isolated(binary: &Path, args: &[&str]) -> Result<Output> {
     let home = tempfile::tempdir().map_err(Error::storage(binary))?;
-    Command::new(binary)
+    let mut command = Command::new(binary);
+    command
         .args(args)
         .env_clear()
         .env("HOME", home.path())
         .env("IX_CONFIG_ROOT", home.path().join("config"))
-        .current_dir(home.path())
-        .output()
-        .map_err(Error::storage(binary))
+        .current_dir(home.path());
+    output(&mut command).map_err(Error::storage(binary))
 }
 
 fn ask(binary: &Path, args: &[&str]) -> Result<String> {

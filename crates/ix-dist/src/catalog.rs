@@ -14,21 +14,26 @@ use ix_marketplace::{
 use ix_trace_rs::implements;
 use semver::VersionReq;
 
-use crate::{Artifact, Code, Error, Result, digest, publish};
+use crate::record::{Platform, SPECIFICATIONS};
+use crate::{Artifact, Code, Error, Result, digest, publish, specifications};
 
 /// Name of the starter bundle, whose publisher operates the official catalog (FR-187).
 const STARTER: &str = "starter";
+/// Name of the module that installs the specification modules (FR-187).
+const QUOIN: &str = "quoin";
 
 /// Copies the newest full release of `agent-ix/starter` and the releases that `ix` selects with
 /// it, with their packages for every platform, from the official catalog into the empty `output`.
+/// The specification modules of its Quoin go into `spec-modules` there. Returns the packages.
 ///
 /// The index is written last. After a refusal the directory has none, so [`crate::archive`]
 /// refuses it too.
 ///
 /// # Errors
-/// Refuses a directory with files, a release that does not resolve on one of its platforms, and
-/// a package that cannot be fetched or differs from its digest.
-#[implements("FR-214-AC-16")]
+/// Refuses a directory with files, a release that does not resolve on one of its platforms, a
+/// package that cannot be fetched or differs from its digest, and a set whose Quoin does not run
+/// here or does not install its specification modules.
+#[implements("FR-214-AC-16", "FR-214-AC-17")]
 pub fn bundled_catalog(fetcher: &impl PackageFetcher, output: &Path) -> Result<Vec<Artifact>> {
     let mut present = output.read_dir().map_err(Error::storage(output))?;
     if present.next().is_some() {
@@ -43,6 +48,8 @@ pub fn bundled_catalog(fetcher: &impl PackageFetcher, output: &Path) -> Result<V
 
     let limit = usize::try_from(MAX_PACKAGE_BYTES)
         .map_err(|_| Error::new(Code::Platform, "this platform cannot hold a package"))?;
+    let here = Platform::host()?.module_platform();
+    let mut quoin = None;
     let mut packages = Vec::new();
     for entry in &selected {
         let Some(release) = entry.release() else {
@@ -64,9 +71,17 @@ pub fn bundled_catalog(fetcher: &impl PackageFetcher, output: &Path) -> Result<V
             }
             let file = location.as_str().to_owned();
             publish(&output.join(&file), &package)?;
+            if entry.name().as_str() == QUOIN && artifact.platform.as_str() == here {
+                quoin = Some(package);
+            }
             packages.push(Artifact { file, sha256 });
         }
     }
+    let quoin = quoin.ok_or_else(|| {
+        let message = format!("the starter set has no {QUOIN} package for {here}");
+        Error::new(Code::Inputs, message)
+    })?;
+    specifications::install(&quoin, &output.join(SPECIFICATIONS))?;
     let entries = selected.into_iter().cloned();
     let index = CatalogIndex::try_with_declarations(
         published.publisher().clone(),
