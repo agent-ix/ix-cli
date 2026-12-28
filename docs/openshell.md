@@ -221,27 +221,20 @@ unavailable. Retire a dedicated gateway or its controller only under its
 own removal procedure. Remove the lab directory, including its kubeconfig
 and isolated ix state, and close the dedicated shell.
 
-## Evidence boundary
+## Evidence to retain
 
-This runbook describes procedures; the commands here are not evidence that
-they have been run. The ticket's recorded local evidence covers ix profile
-receipt lifecycle and synthetic Helm rendering. One disposable local K3s Helm
-run is also recorded in private ticket evidence. It exercised the chart and
-offline role fixtures; Helm was invoked directly, so it does not establish
-that the Rust ix `local up` path or workstation OpenShell service and sandbox
-steps above have been exercised.
+Record each run against its exact target, role and configuration. A rendered
+chart is not a running workload, and a successful direct Helm operation does
+not verify the Rust ix profile lifecycle or the workstation OpenShell service
+and sandbox. Capture those as separate checks.
 
-| Environment or behavior | Evidence status |
+| Check | Record |
 | --- | --- |
-| Local profile lifecycle and policy fixtures | Recorded for the local Rust ix implementation; not a live OpenShell run. |
-| Workstation OpenShell gateway and sandbox | No execution evidence is recorded here. |
-| Disposable Kubernetes workload | A one-node local K3s run installed the chart, completed both offline role Jobs, upgraded, rolled back and uninstalled. The isolated namespace was removed; the private ticket attachment records commands and output. |
-| Cloud and on-premises Kubernetes | No authorized target or execution evidence is identified in the ticket record. |
-| Offline code-lead and reviewer fixtures in Kubernetes | Both fixture Jobs completed. Their recorded decisions were HOLD; this is not a live managed-model run or independent acceptance receipt. |
-| Managed lead and reviewer under live enforced controls | No live managed-agent run, observed decision, adverse case, recovery, and independent receipt are recorded here. |
+| Direct Helm on disposable Kubernetes | Cluster and namespace identity, chart and image digests, release revision, Job conditions and exit codes, policy objects, a network negative control, upgrade/rollback result, and cleanup. |
+| Rust ix local profile lifecycle | Profile and artifact digest, approval or withdrawal receipt, selected gateway and cluster, planned release, applied release health, upgrade or recovery receipt, and uninstall result. |
+| Workstation OpenShell | Service and gateway identity, sandbox configuration, selected profile, health result, a denied action, authorized recovery, and cleanup. |
+| Cloud and on-premises Kubernetes | Repeat the workload and policy checks for each authorized target and record that target's results independently. Do not infer parity from a local cluster. |
+| Managed lead and reviewer | Record role and enforced configuration, observed decision, adverse case, recovery, and an independent verification receipt. Fixture output alone does not establish a live managed-agent run. |
 
-Do not treat the local profile and Helm fixture results as proof for an
-unlisted environment. Record the target, role, configuration, observed
-decision, adverse case, recovery, and independent verification with the
-private ticket evidence when an authorized environment is available. Use
-this procedure only in an authorized disposable environment.
+Run these steps only in an authorized disposable environment. Keep private
+acceptance results with the private ticket evidence.
