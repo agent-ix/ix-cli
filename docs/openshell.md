@@ -97,29 +97,29 @@ helm upgrade --install openshell \
 ```
 
 Do not set `allowUnauthenticatedUsers` to true on a shared gateway.
-Create a private lab directory and use the same path in both terminals. In
-terminal one, copy the generated server CA and client certificate bundle, then
-leave the port-forward running:
+Create a private authentication lab directory and use the same path in both
+terminals. In terminal one, copy the generated server CA and client
+certificate bundle, then leave the port-forward running:
 
 ```sh
-LAB="$(mktemp -d)"
-chmod 700 "$LAB"
-printf 'Set LAB=%s in terminal two\n' "$LAB"
+AUTH_LAB="$(mktemp -d)"
+chmod 700 "$AUTH_LAB"
+printf 'Set AUTH_LAB=%s in terminal two\n' "$AUTH_LAB"
 kubectl --kubeconfig "$KUBECONFIG" --context "$KUBE_CONTEXT" -n openshell \
   get secret openshell-server-tls -o jsonpath='{.data.ca\.crt}' \
-  | base64 -d > "$LAB/server-ca.crt"
+  | base64 -d > "$AUTH_LAB/server-ca.crt"
 kubectl --kubeconfig "$KUBECONFIG" --context "$KUBE_CONTEXT" -n openshell \
   get secret openshell-client-tls -o jsonpath='{.data.tls\.crt}' \
-  | base64 -d > "$LAB/client-tls.crt"
+  | base64 -d > "$AUTH_LAB/client-tls.crt"
 kubectl --kubeconfig "$KUBECONFIG" --context "$KUBE_CONTEXT" -n openshell \
   get secret openshell-client-tls -o jsonpath='{.data.tls\.key}' \
-  | base64 -d > "$LAB/client-tls.key"
-chmod 600 "$LAB"/client-tls.*
+  | base64 -d > "$AUTH_LAB/client-tls.key"
+chmod 600 "$AUTH_LAB"/client-tls.*
 kubectl --kubeconfig "$KUBECONFIG" --context "$KUBE_CONTEXT" -n openshell \
   port-forward --address 127.0.0.1 svc/openshell 17671:8080
 ```
 
-In terminal two, set `LAB`, `KUBECONFIG`, and `KUBE_CONTEXT` to those same
+In terminal two, set `AUTH_LAB`, `KUBECONFIG`, and `KUBE_CONTEXT` to those same
 values. `GetCurrentUser` is a protected OpenShell gRPC method. Send it without
 a client certificate or bearer token, then send the same call with the
 generated client certificate. Disable curl configuration and proxies for
@@ -127,30 +127,38 @@ both requests:
 
 ```sh
 set -eu
-printf '\000\000\000\000\000' > "$LAB/empty-grpc-frame.bin"
+printf '\000\000\000\000\000' > "$AUTH_LAB/empty-grpc-frame.bin"
 curl --disable --noproxy '*' --silent --show-error --http2 \
-  --cacert "$LAB/server-ca.crt" \
-  -D "$LAB/anonymous.headers" -o "$LAB/anonymous.body" \
+  --cacert "$AUTH_LAB/server-ca.crt" \
+  -D "$AUTH_LAB/anonymous.headers" -o "$AUTH_LAB/anonymous.body" \
   -H 'content-type: application/grpc' -H 'te: trailers' \
-  --data-binary @"$LAB/empty-grpc-frame.bin" \
+  --data-binary @"$AUTH_LAB/empty-grpc-frame.bin" \
   https://127.0.0.1:17671/openshell.v1.OpenShell/GetCurrentUser
-cat "$LAB/anonymous.headers"
-grep -qiE '^grpc-status:[[:space:]]*16[[:space:]]*$' "$LAB/anonymous.headers"
+cat "$AUTH_LAB/anonymous.headers"
+grep -qiE '^grpc-status:[[:space:]]*16[[:space:]]*$' "$AUTH_LAB/anonymous.headers"
 
 curl --disable --noproxy '*' --silent --show-error --http2 \
-  --cacert "$LAB/server-ca.crt" --cert "$LAB/client-tls.crt" \
-  --key "$LAB/client-tls.key" \
-  -D "$LAB/authenticated.headers" -o "$LAB/authenticated.body" \
+  --cacert "$AUTH_LAB/server-ca.crt" --cert "$AUTH_LAB/client-tls.crt" \
+  --key "$AUTH_LAB/client-tls.key" \
+  -D "$AUTH_LAB/authenticated.headers" -o "$AUTH_LAB/authenticated.body" \
   -H 'content-type: application/grpc' -H 'te: trailers' \
-  --data-binary @"$LAB/empty-grpc-frame.bin" \
+  --data-binary @"$AUTH_LAB/empty-grpc-frame.bin" \
   https://127.0.0.1:17671/openshell.v1.OpenShell/GetCurrentUser
-grep -qiE '^grpc-status:[[:space:]]*0[[:space:]]*$' "$LAB/authenticated.headers"
+grep -qiE '^grpc-status:[[:space:]]*0[[:space:]]*$' "$AUTH_LAB/authenticated.headers"
 ```
 
 The anonymous call must return gRPC status 16, and the same call with the
 client certificate must return status 0. This pair fails if anonymous user
-calls are enabled or mTLS user authentication is not working. Register the
-gateway as `openshell-k8s` to keep it distinct from the workstation gateway.
+calls are enabled or mTLS user authentication is not working. For CLI access,
+follow the [upstream Kubernetes registration steps](https://docs.nvidia.com/openshell/v0.1.9/kubernetes/setup#register-with-the-cli)
+and give this endpoint a distinct name such as `openshell-k8s`.
+
+Stop the port-forward with Ctrl-C in terminal one, then remove the temporary
+authentication lab, including its client key, from terminal two:
+
+```sh
+rm -rf "$AUTH_LAB"
+```
 
 ## Install an opt-in workload profile
 
