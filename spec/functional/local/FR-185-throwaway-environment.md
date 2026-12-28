@@ -18,7 +18,7 @@ The `ix local ephemeral run` command SHALL create a uniquely named cluster, brin
 
 `ix local ephemeral run --profile PUBLISHER/MODULE:NAME [--timeout SECONDS] [--keep] [--skip-auth] [--logs-dir DIR] -- COMMAND...`
 
-The cluster name is `ix-e2e-` followed by random hexadecimal digits. Its ports are chosen by `auto` (FR-184). Its kubeconfig is a private file, so the operator's kubeconfig is not changed. The command receives `KUBECONFIG`, `IX_KIND_CLUSTER_NAME`, `IX_KUBE_CONTEXT`, `IX_CLUSTER_HTTP_URL` and `IX_CLUSTER_HTTPS_URL`. The URLs are on the loopback address. Child processes get no standard input. Settings, installed modules and stored registry credentials are the operator's: every child reads the configuration root that the run selected, and `--no-project-config` applies to every stage. `--skip-auth` creates the cluster without the identity service, as `ix local init --skip-auth` does, for a profile that does not need it.
+The cluster name is `ix-e2e-` followed by random hexadecimal digits. Its ports are chosen by `auto` (FR-184). Its kubeconfig is a private file, so the operator's kubeconfig is not changed. The command receives `KUBECONFIG`, `IX_KIND_CLUSTER_NAME`, `IX_KUBE_CONTEXT`, `IX_CLUSTER_HTTP_URL` and `IX_CLUSTER_HTTPS_URL`. The URLs are on the loopback address. The command also finds `kind`, `kubectl` and `helm` in its `PATH` ([FR-216](./FR-216-supply-cluster-tools.md)). Child processes get no standard input. Settings, installed modules and stored registry credentials are the operator's: every child reads the configuration root that the run selected, and `--no-project-config` applies to every stage. `--skip-auth` creates the cluster without the identity service, as `ix local init --skip-auth` does, for a profile that does not need it.
 
 Before any provider effect the run resolves the Docker endpoint and daemon ID, writes them with the cluster name to an ownership record under `~/.cache/ix/ephemeral/<name>`, and holds its lock. Every child uses that endpoint, whatever Docker context is selected later. The environment moves through these states.
 
@@ -38,7 +38,7 @@ The cluster has its own host data directory (FR-184). No child inherits `IX_VAUL
 
 Deletion is complete only when the recorded daemon answers with the recorded ID, that daemon no longer lists the cluster, and the host data directory is gone. A container can own files in that directory that the operator cannot delete. The host then removes them through a container of the cluster's node image, without network access. If anything remains, then the host shall keep the record and report the reason, with the path of remaining host data.
 
-`ix local ephemeral cleanup` deletes each recorded cluster whose lock no running process holds, against the Docker daemon the record names. Inherited Docker variables have no effect on it. A cluster without an ownership record is never deleted by this command.
+`ix local ephemeral cleanup` deletes each recorded cluster whose lock no running process holds, against the Docker daemon the record names. Inherited Docker variables have no effect on it. An interrupt does not stop the removal of a cluster. If another one is left, then cleanup exits 130 before it. A cluster without an ownership record is never deleted by this command.
 
 ## Acceptance Criteria
 

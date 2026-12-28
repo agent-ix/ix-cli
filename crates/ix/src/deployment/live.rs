@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use clap::ArgMatches;
 use ix_cli_kit::streams::Record;
-use ix_cluster::{Cluster, DeploymentContext, DeploymentGuard, Executor, ReleaseState};
+use ix_cluster::{Cluster, DeploymentContext, DeploymentGuard, Executor, Program, ReleaseState};
 use ix_deploy::{
     ApplyReport, DeployError, DeployEvent, Helm, LiveOptions, LiveParts, LiveSession,
     ModuleReceipts, Outcome, Plan,
@@ -81,6 +81,7 @@ pub(super) fn run(
     let authority = crate::tunnel::distribution(&inputs.roots);
     let mut start = |installer: Option<&Installer<'_, CanonicalAdmission>>| {
         systems.on_cluster(|executor, cluster| {
+            executor.obtain(Program::Helm)?;
             let providers = Providers {
                 executor,
                 cluster,

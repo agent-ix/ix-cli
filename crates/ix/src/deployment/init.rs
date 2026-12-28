@@ -23,7 +23,7 @@ use ix_cli_kit::streams::Record;
 use ix_cluster::{
     BootstrapCapabilities, BootstrapConfig, BootstrapRequest, BootstrapServices, CatalogEntry,
     Cluster, Context, CredentialBroker, DeploymentGuard, Error, ErrorCode, Executor, HostPorts,
-    InitProgress, InitReport, ManifestSource, Mount, Target,
+    InitProgress, InitReport, ManifestSource, Mount, Program, Target,
 };
 use ix_config::{CLUSTERS, ClusterPorts, ConfigSnapshot, ConfigStore};
 use ix_deploy::{DeployError, DeployErrorCode, Helm, Plan, RenderMode, RenderScope};
@@ -646,6 +646,7 @@ impl<K: Keyring, V: Fn(&str) -> Option<OsString>> Host<'_, K, V> {
         let charts = systems.charts(self.tokens)?;
         let authority = crate::tunnel::distribution(&self.settings.inputs.roots);
         systems.on_cluster(|executor, cluster| {
+            executor.obtain(Program::Helm)?;
             let routes = TunnelRoutes {
                 executor,
                 roots: &self.settings.inputs.roots,

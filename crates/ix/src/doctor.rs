@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use clap::ArgMatches;
 use ix_cli_kit::Outcome;
+use ix_cluster::{Program, supplied_tool};
 use ix_marketplace::MINIMUM_GIT;
 use ix_programs::find_program;
 use ix_trace_rs::implements;
@@ -70,6 +71,16 @@ impl Tool {
             Self::Kind => "kind",
             Self::Kubectl => "kubectl",
             Self::Helm => "helm",
+        }
+    }
+
+    /// The program of which the host has a pinned copy for this platform.
+    const fn supplied(self) -> Option<Program> {
+        match self {
+            Self::Kind => Some(Program::Kind),
+            Self::Kubectl => Some(Program::Kubectl),
+            Self::Helm => Some(Program::Helm),
+            Self::Git | Self::Cargo | Self::Npm | Self::Docker => None,
         }
     }
 
@@ -337,16 +348,28 @@ fn report(
         .map_err(HostError::OutputWrite)
 }
 
-/// Describe a usable tool by its version and path.
+/// Describe a usable tool by its version and path, or a copy that ix can still download.
+#[implements("FR-143-AC-2")]
 fn inspect(tool: Tool) -> Result<String, Problem> {
     let name = tool.name();
-    let path = process_env("PATH")
-        .and_then(|path| find_program(name, &path))
-        .ok_or_else(|| Problem {
-            kind: "dependency_missing",
-            message: format!("`{name}` is not in an absolute PATH directory."),
-            path: None,
-        })?;
+    let installed = process_env("PATH").and_then(|path| find_program(name, &path));
+    let path = match (installed, tool.supplied().and_then(supplied_tool)) {
+        (Some(path), _) => path,
+        (None, Some(copy)) if copy.path.is_file() => copy.path,
+        (None, Some(copy)) => {
+            return Ok(format!(
+                "not installed; ix downloads {} when it is first needed",
+                copy.version
+            ));
+        }
+        (None, None) => {
+            return Err(Problem {
+                kind: "dependency_missing",
+                message: format!("`{name}` is not in an absolute PATH directory."),
+                path: None,
+            });
+        }
+    };
     let output =
         version_output(&path, tool.version_args(), PROBE_LIMIT).map_err(|error| Problem {
             kind: "dependency_failed",

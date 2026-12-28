@@ -3,6 +3,14 @@
 `ix local` uses one kind cluster named `platform`, on host ports 80 and 443.
 `IX_KIND_CLUSTER_NAME` selects another one.
 
+## Programs
+
+Install Docker. `ix` also uses `kind`, `kubectl` and `helm`. If one of them is not on your
+`PATH`, `ix` downloads a pinned version when it is first needed, checks its SHA-256 digest
+and keeps it in `~/.cache/ix/tools`. The three downloads are about 90 MB. With `--offline`,
+`ix` downloads nothing and names the missing program. `ix doctor local` shows which programs
+are in use.
+
 ## Second cluster
 
 ```sh
@@ -71,7 +79,8 @@ ix local ephemeral run --profile agent-ix/stack:development --timeout 900 --logs
 
 This creates a cluster with a unique name, deploys the profile, runs the command
 and deletes the cluster. The command gets `KUBECONFIG`, `IX_KIND_CLUSTER_NAME`,
-`IX_KUBE_CONTEXT`, `IX_CLUSTER_HTTP_URL` and `IX_CLUSTER_HTTPS_URL`. Its exit
+`IX_KUBE_CONTEXT`, `IX_CLUSTER_HTTP_URL` and `IX_CLUSTER_HTTPS_URL`, and it finds
+`kind`, `kubectl` and `helm` on its `PATH`. Its exit
 status is the exit status of the run, except `124` for the time limit and `130`
 for an interrupt.
 

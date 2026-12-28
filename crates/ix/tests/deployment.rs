@@ -437,6 +437,33 @@ fn source_previews_compare_the_live_release_and_never_write() -> Test {
 }
 
 #[test]
+#[trace("FR-216-AC-4")]
+fn an_offline_up_does_not_download_a_missing_program() -> Test {
+    let host = Host::new()?;
+    fs::remove_file(host.path("bin/helm"))?;
+    // The fixture programs need `cat`, and a system directory could have a Helm.
+    std::os::unix::fs::symlink("/bin/cat", host.path("bin/cat"))?;
+    for mode in [&["--diff"][..], &[]] {
+        let output = host
+            .command(env!("CARGO_BIN_EXE_ix"))
+            .env("PATH", host.path("bin"))
+            // A download that starts in spite of the option ends here.
+            .env("ALL_PROXY", "http://127.0.0.1:9")
+            .args(["local", "up", "demo", "--from-source", "--offline"])
+            .args(mode)
+            .output()?;
+        let errors = String::from_utf8(output.stderr)?;
+        assert_eq!(output.status.code(), Some(1), "{errors}");
+        assert!(
+            errors.contains("helm is not installed, and an offline run does not download it."),
+            "{errors}"
+        );
+        assert!(!host.path("home/.cache/ix/tools").exists());
+    }
+    Ok(())
+}
+
+#[test]
 #[trace("FR-107-AC-2", "FR-114-AC-1", "FR-114-AC-2", "FR-054-AC-2")]
 fn offline_image_previews_use_only_verified_stored_packages() -> Test {
     let host = Host::new()?;

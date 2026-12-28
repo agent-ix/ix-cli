@@ -1830,7 +1830,7 @@ fn a_halt_finds_a_release_only_in_its_selected_namespace() -> Test {
 #[test]
 #[trace("FR-163-AC-1")]
 fn every_local_operation_has_one_version_and_one_audience() {
-    let operations = local_operations(&Arc::new(super::Process), &["ix".into()]);
+    let operations = local_operations(&Arc::new(super::Process::default()), &["ix".into()]);
     let listed = operations
         .iter()
         .map(|provider| {

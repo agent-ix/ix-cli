@@ -1670,8 +1670,12 @@ dependencies = [
 name = "ix-cluster"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
+ "flate2",
+ "hex",
  "ix-lifecycle",
+ "ix-programs",
  "ix-trace-rs 0.1.2",
  "jiff",
  "reqwest",
@@ -1680,8 +1684,10 @@ dependencies = [
  "serde",
  "serde_json",
  "signal-hook 0.4.6",
+ "tar",
  "tempfile",
  "thiserror 2.0.24",
+ "ureq",
  "x509-parser",
  "yaml_serde",
  "zeroize",

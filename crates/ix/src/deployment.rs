@@ -26,7 +26,8 @@ use std::process::ExitCode;
 
 use clap::ArgMatches;
 use ix_cluster::{
-    Cluster, Context, DeploymentContext, Executor, HostPorts, KubernetesApi, SystemExecutor, Target,
+    Cluster, Context, DeploymentContext, Executor, HostPorts, KubernetesApi, Program,
+    SystemExecutor, Target,
 };
 use ix_config::{ConfigRoots, ConfigStore, LOCAL, LocalIngress};
 use ix_deploy::{
@@ -217,7 +218,20 @@ pub(crate) trait Systems {
 }
 
 /// The cluster that the environment selects and the public chart registry.
-pub(crate) struct Process;
+#[derive(Default)]
+pub(crate) struct Process {
+    /// Whether the invocation refuses to download a missing cluster program.
+    offline: bool,
+}
+
+impl Process {
+    #[implements("FR-216-AC-4")]
+    pub(crate) fn new(args: &ArgMatches) -> Self {
+        // Not every local route defines the flag.
+        let offline = matches!(args.try_get_one::<bool>("offline"), Ok(Some(true)));
+        Self { offline }
+    }
+}
 
 impl Systems for Process {
     type Executor = SystemExecutor;
@@ -229,7 +243,7 @@ impl Systems for Process {
     ) -> Result<T, HostError> {
         let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
         let ambient = Ambient::capture()?;
-        let executor = SystemExecutor::process()?;
+        let executor = SystemExecutor::process()?.offline(self.offline);
         let cluster = Cluster::connect(&executor, target, ambient.environment())?;
         work(&executor, &cluster)
     }
@@ -288,6 +302,7 @@ pub(crate) fn run_observed(
         return live::run(systems, &inputs, &selected, args, output, events).map(|(exit, _)| exit);
     };
     systems.on_cluster(|executor, cluster| {
+        executor.obtain(Program::Helm)?;
         let bound = cluster.deployment_context()?;
         let inputs = inputs.on_ports(bound.published_ports());
         let plan = if let Some(module) = &selected.module {
