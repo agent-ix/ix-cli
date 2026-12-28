@@ -86,8 +86,9 @@ impl JournalError {
 
     pub(super) fn path(&self) -> Option<&Path> {
         match self {
-            Self::Unreadable { path, .. } | Self::Io { path, .. } => Some(path),
-            Self::CopyMissing(path) => Some(path),
+            Self::Unreadable { path, .. } | Self::Io { path, .. } | Self::CopyMissing(path) => {
+                Some(path)
+            }
             Self::Busy => None,
         }
     }

@@ -14,11 +14,6 @@
 #![cfg(target_os = "linux")]
 
 #[path = "support/approval.rs"]
-#[allow(
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "failed fixture IO fails the test"
-)]
 mod approval;
 #[path = "support/no_charts.rs"]
 mod no_charts;

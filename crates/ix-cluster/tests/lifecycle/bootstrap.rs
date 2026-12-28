@@ -3,8 +3,6 @@
 
 //! Bootstrap ordering, deadlines, interruption and provider stage recovery.
 
-use serde::Deserialize as _;
-
 use super::*;
 
 const PHASES: [Phase; 13] = [

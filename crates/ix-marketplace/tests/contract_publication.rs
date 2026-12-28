@@ -4,7 +4,7 @@
 //! Cached discovery, exact approval and activation publication.
 
 #![cfg(unix)]
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::indexing_slicing, clippy::panic, clippy::unwrap_used)]
 
 #[path = "lifecycle/fixture.rs"]
 #[allow(
@@ -68,16 +68,20 @@ impl PackageFetcher for Disconnected {
     }
 }
 
+fn remote_source() -> CatalogSource {
+    serde_json::from_value(json!({
+        "id":"remote", "publisher":"fixture",
+        "location":{"kind":"https","endpoint":"https://catalog.example.test/ix-index.json"}
+    }))
+    .unwrap()
+}
+
 #[test]
 #[trace("FR-052-AC-2", "FR-061-AC-2", "FR-060-AC-7")]
 fn a_cached_match_without_bytes_cannot_secure_approval_or_write_state() {
     let fixture = Fixture::new();
     let package = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-    let source: CatalogSource = serde_json::from_value(json!({
-        "id":"remote", "publisher":"fixture",
-        "location":{"kind":"https","endpoint":"https://catalog.example.test/ix-index.json"}
-    }))
-    .unwrap();
+    let source = remote_source();
     let cache = CatalogCache::new(fixture.root.with_file_name("operator-cache"));
     let index = Index(fs::read(&fixture.catalog.index).unwrap());
     let request = |mode, now| SearchRequest {
@@ -257,7 +261,10 @@ fn refused_admission_approval_and_trust_cannot_publish_or_start_an_effect() {
         assert_eq!(refused.code(), code);
         assert!(refused.committed().is_none());
         assert!(installer.list().unwrap().is_empty());
-        assert!(installer.bindings().unwrap().is_empty());
+        assert_eq!(
+            installer.bindings().unwrap(),
+            [] as [ContributionBinding; 0]
+        );
         assert!(
             files(&fixture.root)
                 .keys()
@@ -397,7 +404,7 @@ fn activation_interruptions_reopen_the_exact_authoritative_generation() {
                 let error = outcome.unwrap_err();
                 assert_eq!(error.code(), LifecycleCode::StorageUnavailable);
                 assert_eq!(error.committed().unwrap().phase, CommitPhase::Installed);
-                assert_eq!(installer.bindings().unwrap(), [prior.clone()]);
+                assert_eq!(installer.bindings().unwrap(), std::slice::from_ref(&prior));
                 assert_eq!(installer.list().unwrap().len(), 2);
             }
             FailurePoint::ReferenceSync => {

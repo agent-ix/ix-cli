@@ -860,6 +860,7 @@ pub(super) fn ungranted() -> LifecycleError {
 
 #[cfg(all(test, unix))]
 #[expect(clippy::unwrap_used, reason = "test failures need the source error")]
+#[expect(clippy::indexing_slicing, reason = "the test edits its own record")]
 mod tests {
     use std::fs;
     use std::sync::mpsc;

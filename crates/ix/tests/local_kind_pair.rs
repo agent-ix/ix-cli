@@ -10,11 +10,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[path = "support/approval.rs"]
-#[allow(
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "failed fixture IO fails the test"
-)]
 mod approval;
 #[path = "support/charts.rs"]
 mod charts;
@@ -1092,6 +1087,7 @@ spec:
 #[test]
 #[ignore = "needs IX_IDENTITY_INPUTS, IX_IDENTITY_CHART_VERSION, Docker, kind, kubectl, Helm and curl; creates one disposable cluster"]
 #[trace("FR-055-AC-6", "FR-096-AC-1", "FR-096-AC-4", "FR-184-AC-6")]
+#[expect(clippy::too_many_lines, reason = "one ordered live scenario")]
 fn an_init_installs_the_real_identity_chart() -> Test {
     let inputs = PathBuf::from(std::env::var("IX_IDENTITY_INPUTS")?).canonicalize()?;
     let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);

@@ -14,6 +14,10 @@
     clippy::panic,
     reason = "failed fixture IO fails the test"
 )]
+#![allow(
+    clippy::indexing_slicing,
+    reason = "a missing member of a JSON report reads as null"
+)]
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -608,7 +612,12 @@ fn the_next_update_restores_a_package_that_npm_left_incomplete() {
     let mut after = fixture.snapshot();
     let npm = fixture.path("prefix/bin/npm");
     after.insert(npm.clone(), before.get(&npm).unwrap().clone());
-    assert!(after == before);
+    let changed: Vec<_> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| after.get(*path) != before.get(*path))
+        .collect();
+    assert!(changed.is_empty(), "{changed:?}");
 }
 
 #[trace("FR-143-AC-1", "FR-143-AC-3")]
@@ -877,7 +886,8 @@ fn the_published_typescript_release_switches_to_the_rust_package_and_back() {
         .collect();
     archives.sort();
     let archives: Vec<_> = archives.iter().map(|path| assembled(path)).collect();
-    let rust = archives[0].manifest["version"].as_str().unwrap().to_owned();
+    let rust = &archives.first().unwrap().manifest["version"];
+    let rust = rust.as_str().unwrap().to_owned();
     let origin = registry(archives, vec![manifest]);
     fixture.real_npm(&origin);
 

@@ -442,8 +442,19 @@ pub(crate) fn update(
         return report(&event, output);
     }
     // A dependant gets a new receipt without a new version, so compare receipts.
-    let after = installer.list()?;
-    let rollback: Vec<_> = before
+    let rollback = replaced(&before, &installer.list()?);
+    report(
+        &UpdateEvent::Updated {
+            rollback: &rollback,
+            project: scope.project_root().is_some(),
+        },
+        output,
+    )
+}
+
+/// Receipts that were active before the update and are not active after it.
+fn replaced(before: &[ModuleListing], after: &[ModuleListing]) -> Vec<ReceiptId> {
+    before
         .iter()
         .filter(|row| {
             row.activation.is_some()
@@ -452,14 +463,7 @@ pub(crate) fn update(
                     .any(|new| new.activation.is_some() && new.receipt == row.receipt)
         })
         .map(|row| row.receipt)
-        .collect();
-    report(
-        &UpdateEvent::Updated {
-            rollback: &rollback,
-            project: scope.project_root().is_some(),
-        },
-        output,
-    )
+        .collect()
 }
 
 /// One update of the selected modules, up to its publication.
@@ -497,12 +501,12 @@ impl Change<'_> {
             let plan = self
                 .installer
                 .plan_update(self.baseline, update.lock.clone())?;
-            let reused = approved
+            let earlier = approved
                 .as_ref()
                 .map(|prior| self.installer.approval_for_update_retry(&plan, prior))
                 .transpose()?
                 .flatten();
-            let approval = if let Some(approval) = reused {
+            let approval = if let Some(approval) = earlier {
                 approval
             } else {
                 confirm_install(output, &plan, self.authority, &heading(&update), false)?

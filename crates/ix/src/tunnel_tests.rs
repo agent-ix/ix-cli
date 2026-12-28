@@ -25,7 +25,7 @@ use ix_trace_rs::trace;
 use ix_tunnel::{Authority as _, ChartOrigin, ConnectorChart, Error, ErrorCode, InstalledRelease};
 use tempfile::TempDir;
 
-use super::{AutoStart, ConnectorReleaseRemover, HostError, Request, SetupInput, Vault, perform};
+use super::{AutoStart, ConnectorReleaseRemover, HostError, Operation, Request, SetupInput, Vault};
 use crate::dispatch::{BuiltinRoute, InvocationOutput, Providers};
 use crate::events::AppEvents;
 use crate::terminal::Terminal;
@@ -359,14 +359,17 @@ impl Providers for TunnelRoutes<'_> {
             cluster: self.cluster,
             expected: None,
         };
-        perform(
-            &request,
-            Some(&credentials),
+        Operation {
+            request: &request,
+            credentials: Some(&credentials),
+            cluster: &bound,
+            executor: self.cluster,
+            authority: self.profile,
+            target: &target,
+        }
+        .perform(
             args,
             output,
-            (&bound, self.cluster),
-            self.profile,
-            &target,
             &mut connector_removal,
             &mut AppEvents::default(),
         )
@@ -380,10 +383,10 @@ struct SyntheticConnectorRemoval<'a> {
 
 impl ConnectorReleaseRemover for SyntheticConnectorRemoval<'_> {
     fn observe(&mut self, release: &InstalledRelease) -> Result<(), Error> {
-        if !release
+        if release
             .chart
             .strip_prefix("cloudflared-")
-            .is_some_and(|version| !version.is_empty())
+            .is_none_or(str::is_empty)
         {
             return Err(Error::new(
                 ErrorCode::Unadmitted,

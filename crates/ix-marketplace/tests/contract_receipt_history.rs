@@ -3,7 +3,7 @@
 
 //! The states that events and listings report for the same retained receipts.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::indexing_slicing, clippy::unwrap_used)]
 
 #[path = "lifecycle/fixture.rs"]
 #[allow(

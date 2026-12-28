@@ -317,7 +317,7 @@ fn redis_service_survives_pod_replacement() -> Test {
     let initial_restarts = lab.platform(&restarts)?.parse::<u32>()?;
     let claim = ["get", "pvc/redis-pvc", "-o", "jsonpath={.metadata.uid}"];
     let uid = lab.platform(&claim)?;
-    assert!(!uid.is_empty());
+    assert_ne!(uid, "");
     let revision = ["get", "secret", "-l", "owner=helm,name=redis", "-o", "name"];
     let first = lab.platform(&revision)?;
     assert_eq!(first, "secret/sh.helm.release.v1.redis.v1");

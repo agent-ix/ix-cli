@@ -4,6 +4,7 @@
 //! V1 authority proof from a real locally linked command and its own approved grant.
 //! No catalog release or synthetic authority can authorize this fixture.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 
@@ -40,7 +41,7 @@ fn admission() -> CanonicalAdmission {
     CanonicalAdmission::new(
         Version::new(1, 2, 0),
         TargetPlatform::try_new("linux/x86_64").unwrap(),
-        Default::default(),
+        BTreeSet::default(),
     )
 }
 

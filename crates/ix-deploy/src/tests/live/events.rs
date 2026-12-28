@@ -74,7 +74,7 @@ fn a_refused_deployment_finishes_without_claiming_a_helm_transition() -> Test {
         fixture.events.0.as_slice(),
         [DeployEvent::Finished(DeployCompletion::Apply(Err(_)))]
     ));
-    assert!(fixture.api.take_writes().is_empty());
+    assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
     Ok(())
 }
 

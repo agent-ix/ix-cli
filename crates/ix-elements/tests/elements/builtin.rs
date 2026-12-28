@@ -161,6 +161,7 @@ fn a_new_element_is_a_usable_template() {
 }
 
 /// The program of the real release that the templates are written for.
+#[expect(clippy::expect_used, reason = "failed fixture setup stops the test")]
 fn cookiecutter() -> PathBuf {
     let output = Command::new("uvx")
         .args(["--from", "cookiecutter==2.7.1", "sh", "-c"])

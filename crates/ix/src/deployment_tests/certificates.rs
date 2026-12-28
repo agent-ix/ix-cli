@@ -25,7 +25,7 @@ fn a_guard_refusal_starts_no_automatic_certificate_refresh() -> Test {
         assert!(matches!(result, Ok((Err(_), _, _))));
         Ok(())
     })?;
-    assert!(certificate_reads(&fixture).is_empty());
+    assert_eq!(certificate_reads(&fixture), [] as [String; 0]);
     Ok(())
 }
 
@@ -40,7 +40,7 @@ fn missing_required_credentials_start_no_automatic_certificate_refresh() -> Test
     )?;
     let result = fixture.up(&["first"])?;
     assert!(result.0.is_err());
-    assert!(certificate_reads(&fixture).is_empty());
+    assert_eq!(certificate_reads(&fixture), [] as [String; 0]);
     assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
     Ok(())
 }

@@ -4,6 +4,11 @@
 //! Retained FR-020 behavior at the Rust settings, credential and diagnostic boundaries.
 //! The npm schema had no per-host map. The Rust schema also supplies empty auth.hosts.
 
+#![allow(
+    clippy::indexing_slicing,
+    reason = "a missing member of a JSON report reads as null"
+)]
+
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -113,7 +118,7 @@ fn a_local_key_in_core_is_refused_with_a_redacted_repair_route() -> Test {
         response.status.code(),
         Some(i32::from(Outcome::Invalid.code()))
     );
-    assert!(response.stdout.is_empty());
+    assert_eq!(response.stdout, b"");
     let record: Value = serde_json::from_slice(&response.stderr)?;
     assert_eq!(record["kind"], "config_invalid");
     assert_eq!(record["reason"], "invalid_field");

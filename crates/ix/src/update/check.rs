@@ -219,8 +219,7 @@ impl Policy {
                 let auto_install = env
                     .var("IX_UPDATE_AUTO_INSTALL")
                     .and_then(|value| value.into_string().ok())
-                    .map(|value| value == "true")
-                    .unwrap_or_else(|| is_true(&update, "autoInstall"));
+                    .map_or_else(|| is_true(&update, "autoInstall"), |value| value == "true");
                 (
                     auto_install,
                     core.incident().is_none() && checks_enabled(&core, env),

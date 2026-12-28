@@ -549,7 +549,7 @@ fn linked_profile_recovers_across_host_restarts() -> Test {
         .chain(all.iter().map(String::as_str))
         .collect();
     site.approve(&removal);
-    assert!(site.receipts()?.is_empty());
+    assert_eq!(site.receipts()?, [] as [String; 0]);
     assert_eq!(site.refused(&args)?.0, "receipt_missing");
     assert_only_reads(&site.0.calls()?);
     Ok(())

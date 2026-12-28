@@ -16,7 +16,8 @@ use ix_marketplace::{
     CatalogFetcher, CatalogIndex, CatalogSource, CatalogSourceId, CatalogSources, ContributionKind,
     GitRevision, HttpsEndpoint, INDEX_FILENAME, LocalCatalogPath, MAX_INDEX_BYTES, Marketplace,
     MetadataOrigin, ModuleId, ModuleName, ModuleOrigin, NativeFetcher, PackageRelease, PublisherId,
-    SearchMode, SearchReport, SearchRequest, SourceLocation, TargetPlatform, write_index,
+    RootAssignment, SearchMode, SearchReport, SearchRequest, SourceLocation, TargetPlatform,
+    write_index,
 };
 use ix_trace_rs::trace;
 use serde_json::json;
@@ -1330,7 +1331,10 @@ fn only_registered_distribution_sources_can_assign_an_unreserved_root() {
         );
     }
     let registered = std::slice::from_ref(&source);
-    assert!(cache.assignments(registered).unwrap().is_empty());
+    assert_eq!(
+        cache.assignments(registered).unwrap(),
+        [] as [(CatalogSourceId, RootAssignment); 0]
+    );
     assert!(
         browse(&source, "meter", SearchMode::Refresh)
             .failures
@@ -1349,8 +1353,14 @@ fn only_registered_distribution_sources_can_assign_an_unreserved_root() {
     assert_eq!(owner, source.id());
     assert_eq!(assignment.root.as_str(), "meter");
     assert_eq!(assignment.environment.first().unwrap().as_str(), "METER_*");
-    assert!(cache.assignments(&[untrusted]).unwrap().is_empty());
-    assert!(cache.assignments(&[]).unwrap().is_empty());
+    assert_eq!(
+        cache.assignments(&[untrusted]).unwrap(),
+        [] as [(CatalogSourceId, RootAssignment); 0]
+    );
+    assert_eq!(
+        cache.assignments(&[]).unwrap(),
+        [] as [(CatalogSourceId, RootAssignment); 0]
+    );
     for bad in ["*", "A*B", "AB*"] {
         let mut malformed = index("meter");
         malformed["assignments"][0]["environment"] = json!([bad]);

@@ -299,6 +299,10 @@ impl Lab {
 }
 
 impl Lab {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one function writes the record in the order of its sections"
+    )]
     fn record(
         &self,
         name: &str,

@@ -262,14 +262,6 @@ impl Systems for Process {
 }
 
 #[implements("FR-105-AC-1", "FR-106-AC-4", "FR-114-AC-1", "FR-114-AC-2")]
-pub(crate) fn run(
-    systems: &impl Systems,
-    args: &ArgMatches,
-    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
-) -> Result<ExitCode, HostError> {
-    run_observed(systems, args, output, &mut |_| {})
-}
-
 pub(crate) fn run_observed(
     systems: &impl Systems,
     args: &ArgMatches,
@@ -753,9 +745,12 @@ impl Inputs {
     }
 }
 
+/// A site values file and its content.
+type SiteValues = (PathBuf, Values);
+
 /// Verified charts with the operator's values, independent of a cluster.
 struct Acquired {
-    packages: Vec<(StoredChart, Option<(PathBuf, Values)>, bool)>,
+    packages: Vec<(StoredChart, Option<SiteValues>, bool)>,
     excluded_children: BTreeSet<ReleaseName>,
     advertised_versions: BTreeMap<ReleaseName, ChartTag>,
 }

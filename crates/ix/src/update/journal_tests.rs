@@ -375,7 +375,7 @@ fn failed_restore_leaves_the_journal_and_recovery_copy() {
 #[test]
 fn malformed_unknown_and_missing_copy_states_change_no_recovery_files() {
     for journal_bytes in [
-        br#"not-json"#.to_vec(),
+        b"not-json".to_vec(),
         serde_json::to_vec(&Journal {
             format: FORMAT + 1,
             phase: Phase::Prepared,
@@ -442,5 +442,5 @@ fn a_second_updater_is_refused_while_the_first_holds_its_lock() {
     let status = inspect(&fixture.executable).unwrap().unwrap();
     assert!(status.in_progress);
     assert_eq!(status.copy, copy);
-    assert!(!recover(&fixture.executable).is_ok());
+    assert!(recover(&fixture.executable).is_err());
 }

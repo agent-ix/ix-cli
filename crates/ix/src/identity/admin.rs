@@ -640,15 +640,6 @@ fn seed_credential(
 ///
 /// `open` connects the selected principal, which must not be the operator principal.
 #[implements("FR-096-AC-1", "FR-096-AC-2", "FR-096-AC-4")]
-pub(crate) fn seed_admin(
-    executor: &impl Executor,
-    context: &Context,
-    open: &OpenApi<'_>,
-    domain: &str,
-) -> Result<BootstrapReport, Failure> {
-    seed_admin_observed(executor, context, open, domain, &mut |_| {})
-}
-
 pub(crate) fn seed_admin_observed(
     executor: &impl Executor,
     context: &Context,

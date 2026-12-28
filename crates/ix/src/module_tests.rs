@@ -6,12 +6,16 @@
 //! Every case enters through [`crate::execute`]. The module executable is the
 //! `module-fixture` example, which `cargo test -p ix` builds.
 
-mod installed;
 mod flow_help;
+mod installed;
 #[path = "../tests/support/package.rs"]
 pub(crate) mod package;
 #[cfg(target_os = "linux")]
 #[path = "../tests/support/stack.rs"]
+#[allow(
+    dead_code,
+    reason = "the host tests link the stack and never publish it"
+)]
 pub(crate) mod stack;
 
 use std::cell::{Cell, RefCell};

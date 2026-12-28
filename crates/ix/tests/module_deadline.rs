@@ -91,11 +91,8 @@ expect = {{ exit = 0 }}
     }
     let result = host.wait_with_output().unwrap();
     drained.unwrap();
-    assert!(
-        pid.is_file(),
-        "{}",
-        String::from_utf8_lossy(&bytes[filled..])
-    );
+    let diagnostics = String::from_utf8(bytes.split_off(filled)).unwrap();
+    assert!(pid.is_file(), "{diagnostics}");
     assert!(
         reaped,
         "supervisor left its child alive until the diagnostic reader resumed"
@@ -104,11 +101,12 @@ expect = {{ exit = 0 }}
         result.status.code(),
         Some(i32::from(Outcome::Refused.code()))
     );
-    assert!(result.stdout.is_empty());
+    assert_eq!(result.stdout, b"");
     assert!(!later.exists());
-    let lines = std::str::from_utf8(&bytes[filled..]).unwrap();
-    let record: serde_json::Value = serde_json::from_str(lines.lines().last().unwrap()).unwrap();
-    assert_eq!(record["kind"], "fixture_failed");
-    assert_eq!(record["subject"], "blocked");
-    assert!(record["message"].as_str().unwrap().contains("1 seconds"));
+    let record: serde_json::Value =
+        serde_json::from_str(diagnostics.lines().last().unwrap()).unwrap();
+    let field = |name| record.get(name).and_then(serde_json::Value::as_str);
+    assert_eq!(field("kind"), Some("fixture_failed"));
+    assert_eq!(field("subject"), Some("blocked"));
+    assert!(field("message").unwrap().contains("1 seconds"));
 }

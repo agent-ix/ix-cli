@@ -474,12 +474,9 @@ fn due_candidate_at(
     mut read_head: impl FnMut(Duration) -> Result<GitRevision, CatalogError>,
 ) -> Option<(GitRevision, bool)> {
     let now = now.ok()?;
-    let record = match cache.read(&install.revision, now) {
-        Ok(record) => record,
-        // An unusable advisory record is equivalent to no record. A fresh
-        // lookup can replace it with a valid attempt record.
-        Err(CacheError::Unreadable) => None,
-    };
+    // An unusable advisory record is equivalent to no record. A fresh
+    // lookup can replace it with a valid attempt record.
+    let record = cache.read(&install.revision, now).unwrap_or_default();
     let (candidate, live) = match record {
         Some(record) if record.age(now) < interval => (record.candidate, false),
         prior => {

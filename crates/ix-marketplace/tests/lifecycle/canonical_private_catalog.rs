@@ -219,7 +219,7 @@ pub(super) fn command_variables_follow_the_approved_receipt() {
     assert_eq!(first.assignments()[0].environment[0].as_str(), "METER_*");
     let consent = first.authorize(|_| true).unwrap();
     trust.trust_install(&first, &consent).unwrap();
-    let installed = installer
+    let initial = installer
         .install(
             &first,
             &consent,
@@ -249,7 +249,7 @@ pub(super) fn command_variables_follow_the_approved_receipt() {
     assert_eq!(stale.code(), LifecycleCode::ApprovalRequired);
     let before = installer.list().unwrap();
     assert_eq!(before.len(), 1);
-    assert_eq!(before[0].receipt, installed.receipts[0]);
+    assert_eq!(before[0].receipt, initial.receipts[0]);
     assert_eq!(before[0].assignments, first.assignments());
     assert_eq!(visible_variables(&site), vec!["METER_HOME"]);
 
@@ -264,7 +264,7 @@ pub(super) fn command_variables_follow_the_approved_receipt() {
             &Uninterrupted,
         )
         .unwrap();
-    assert_ne!(updated.receipts, installed.receipts);
+    assert_ne!(updated.receipts, initial.receipts);
     let rows = installer.list().unwrap();
     let running = rows.iter().find(|item| item.activation.is_some()).unwrap();
     assert_eq!(running.receipt, updated.receipts[0]);

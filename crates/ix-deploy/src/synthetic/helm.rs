@@ -529,12 +529,12 @@ fn install(
                 entries.insert(key.to_owned(), value.into());
             }
         }
-        if let Some(metadata) = body.get_mut("metadata").and_then(Value::as_object_mut) {
-            if document.collection(namespace).contains("/namespaces/") {
-                metadata
-                    .entry("namespace")
-                    .or_insert_with(|| namespace.into());
-            }
+        if document.collection(namespace).contains("/namespaces/")
+            && let Some(metadata) = body.get_mut("metadata").and_then(Value::as_object_mut)
+        {
+            metadata
+                .entry("namespace")
+                .or_insert_with(|| namespace.into());
         }
         let path = document.object(namespace);
         if client.send("GET", &path, &Value::Null)?.0 == 404 {

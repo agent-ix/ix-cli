@@ -170,6 +170,10 @@ fn reply(code: i32, stdout: impl Into<Vec<u8>>) -> CommandResult {
 }
 
 impl Executor for SyntheticKind {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the fixture enumerates the exact provider argv surface"
+    )]
     fn execute(&self, request: CommandRequest<'_>) -> Result<CommandResult, Error> {
         let args: Vec<_> = request
             .args
@@ -365,7 +369,7 @@ fn mcp_lifecycle_creates_one_kind_and_checks_readiness_without_bootstrapping()
     for status in ["created", "already_exists"] {
         let result = run_route(&kind, root.path(), &args)?;
         assert_eq!(result.exit, ExitCode::SUCCESS, "{}", result.stderr);
-        assert!(result.stderr.is_empty());
+        assert_eq!(result.stderr, "");
         let value: serde_json::Value = serde_json::from_str(&result.stdout)?;
         assert_eq!(value, json!({"cluster": NAME, "status": status}));
     }
@@ -395,7 +399,7 @@ fn mcp_lifecycle_creates_one_kind_and_checks_readiness_without_bootstrapping()
     };
     let result = run_route(&failed_creation, root.path(), &args)?;
     assert_ne!(result.exit, ExitCode::SUCCESS);
-    assert!(result.stdout.is_empty());
+    assert_eq!(result.stdout, "");
     assert!(result.stderr.contains("did not become ready"));
     assert_eq!(failed_creation.creations.get(), 1);
 
@@ -405,7 +409,7 @@ fn mcp_lifecycle_creates_one_kind_and_checks_readiness_without_bootstrapping()
     };
     let result = run_route(&unverified_context, root.path(), &args)?;
     assert_ne!(result.exit, ExitCode::SUCCESS);
-    assert!(result.stdout.is_empty());
+    assert_eq!(result.stdout, "");
     assert!(result.stderr.contains("cluster_target_unverified"));
     assert_eq!(unverified_context.creations.get(), 0);
     Ok(())

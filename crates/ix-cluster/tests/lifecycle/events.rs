@@ -26,7 +26,7 @@ fn power_events_follow_observed_members_and_status_finishes_without_transitions(
             && exit.from == enter.to
             && exit.to == Some(PowerState::Halted)
             && enter.subject == exit.subject
-            && [&stopped.nodes[0], &stopped.nodes[1]] == [first, second]
+            && stopped.nodes.iter().eq([first, second])
             && report.nodes == stopped.nodes
             && report.code.is_none()
     ));
@@ -118,6 +118,6 @@ fn a_refusal_reports_the_code_without_claiming_a_transition()
             api_ready: None,
         }))] if nodes.is_empty()
     ));
-    assert!(fixture.writes().is_empty());
+    assert_eq!(fixture.writes(), [] as [String; 0]);
     Ok(())
 }

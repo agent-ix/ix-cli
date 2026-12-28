@@ -1200,7 +1200,7 @@ fn confirm_path(path: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[expect(clippy::unwrap_used, reason = "test failures need the source error")]
 mod tests {
     use ix_module::manifest::ModuleManifest;
     use ix_trace_rs::trace;

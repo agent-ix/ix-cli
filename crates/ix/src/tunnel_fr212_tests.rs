@@ -51,8 +51,8 @@ fn ready_and_proven_status_uses_the_same_typed_report_in_text_and_json() -> Test
     );
     let report: TunnelStatus = serde_json::from_str(&json.stdout)?;
     assert_eq!(report.summary, StatusSummary::Success);
-    assert_eq!(report.exposures.len(), 1);
-    assert_eq!(report.exposures[0].exposure, ExposureState::Proven);
+    let states: Vec<_> = report.exposures.iter().map(|row| &row.exposure).collect();
+    assert_eq!(states, [&ExposureState::Proven]);
     Ok(())
 }
 
@@ -90,9 +90,11 @@ fn drifted_and_pending_status_is_a_warning_without_success_text() -> TestResult 
     );
     assert!(status.stdout.contains("drifted: missing docs.example.dev"));
     assert!(status.stdout.contains("application exposure pending"));
-    assert!(status
-        .stdout
-        .contains("One or more recorded exposures are not proven."));
+    assert!(
+        status
+            .stdout
+            .contains("One or more recorded exposures are not proven.")
+    );
     assert!(
         !status
             .stdout
@@ -121,8 +123,8 @@ fn undecodable_status_evidence_exits_one_with_distinct_reasons() -> TestResult {
         assert_eq!(status.exit, std::process::ExitCode::FAILURE, "{resource}");
         let report: TunnelStatus = serde_json::from_str(&status.stdout)?;
         assert_eq!(
-            report.exposures[0].exposure,
-            ExposureState::Unknown { reason },
+            report.exposures.first().map(|row| &row.exposure),
+            Some(&ExposureState::Unknown { reason }),
             "{resource}"
         );
         assert!(matches!(report.summary, StatusSummary::Error { .. }));

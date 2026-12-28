@@ -3,6 +3,8 @@
 
 //! Synthetic modules and host invocations for the authoring tests.
 
+#![allow(clippy::expect_used, reason = "a broken workspace stops the test")]
+
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;

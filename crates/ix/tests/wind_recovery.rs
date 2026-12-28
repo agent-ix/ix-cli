@@ -6,14 +6,13 @@
 
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
+#![allow(
+    clippy::indexing_slicing,
+    reason = "a missing member of a JSON report reads as null"
+)]
 
 #[path = "support/approval.rs"]
-#[allow(
-    dead_code,
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "one of two helpers is used, and failed fixture IO fails the test"
-)]
+#[allow(dead_code, reason = "one of two helpers is used")]
 mod approval;
 #[path = "support/no_charts.rs"]
 mod no_charts;
@@ -233,7 +232,7 @@ impl Lab {
     fn create_cluster(&self) -> Test {
         let node = env::var("IX_WIND_NODE")?;
         run(self.cmd("docker").args(["image", "inspect", &node]))?;
-        assert!(self.nodes()?.is_empty());
+        assert_eq!(self.nodes()?, "");
         run(self
             .cmd("kind")
             .args([
@@ -360,7 +359,7 @@ impl Lab {
         } else {
             self.ix(&["cluster", "down", "--yes"])?;
         }
-        assert!(self.nodes()?.is_empty());
+        assert_eq!(self.nodes()?, "");
         self.cluster = Cluster::Absent;
         Ok(())
     }
@@ -763,6 +762,10 @@ impl Lab {
     }
 
     /// The export stays in the test process. Neither tar stream goes into evidence.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one ordered drill loses and restores one cluster"
+    )]
     fn drill(&mut self, earlier: Option<&str>) -> Test<String> {
         let corrected = earlier.is_some();
         let folder = self.plan(corrected)?;
@@ -810,7 +813,7 @@ impl Lab {
         self.turbines()?;
         self.refresh(&folder, &original_plan)?;
         let started = records::utc()?;
-        let lost = Instant::now();
+        let outage = Instant::now();
         let loss = if corrected {
             saved.elapsed()
         } else {
@@ -873,7 +876,7 @@ impl Lab {
             eprintln!("Unprotected plan refused: missing public key on the new node");
             finished.extend([Some(records::utc()?), None, None]);
         }
-        let elapsed = lost.elapsed();
+        let elapsed = outage.elapsed();
         let result = records::Measurement {
             started,
             ended: records::utc()?,

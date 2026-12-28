@@ -772,15 +772,11 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
             self.certificate_timeout,
         ) {
             Ok(None) => Ok(()),
-            Ok(Some(error)) => {
-                self.certificate_warning = Some(error.to_string());
-                Ok(())
-            }
             Err(error) if error.code() == ErrorCode::Interrupted => Err(DeployError::new(
                 DeployErrorCode::Interrupted,
                 error.to_string(),
             )),
-            Err(error) => {
+            Ok(Some(error)) | Err(error) => {
                 self.certificate_warning = Some(error.to_string());
                 Ok(())
             }

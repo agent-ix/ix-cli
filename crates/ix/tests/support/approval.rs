@@ -3,6 +3,12 @@
 
 //! Operator approval of a planned change through a pseudoterminal.
 
+#![allow(
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "the terminal driver stops the test on a broken terminal"
+)]
+
 use std::fs::File;
 use std::io::{Read, Write};
 use std::process::{Command, Output, Stdio};

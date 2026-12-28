@@ -64,7 +64,7 @@ fn apply_refuses_every_release_before_a_request_or_command() -> Test {
             DeployEvent::Finished(DeployCompletion::Apply(Ok(_)))
         ] if *key == report.key
     ));
-    assert!(fixture.sources.lookups.is_empty());
+    assert_eq!(fixture.sources.lookups, [] as [String; 0]);
     Ok(())
 }
 

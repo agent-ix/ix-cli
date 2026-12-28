@@ -57,7 +57,7 @@ fn an_oversized_refresh_keeps_the_last_readable_record() -> Result<(), Box<dyn E
         &cache,
         &Catalog("wrong".into()),
         SearchMode::Offline,
-        Duration::from_secs(86400),
+        Duration::from_hours(24),
     )
     .list(&tap)?;
     assert_eq!(offline, accepted);

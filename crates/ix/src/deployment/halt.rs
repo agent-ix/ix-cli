@@ -42,14 +42,6 @@ pub(super) struct Selection {
 }
 
 #[implements("FR-161-AC-1", "FR-161-AC-2", "FR-161-AC-6")]
-pub(crate) fn run(
-    systems: &impl Systems,
-    args: &ArgMatches,
-    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
-) -> Result<ExitCode, HostError> {
-    run_observed(systems, args, output, &mut |_| {})
-}
-
 pub(crate) fn run_observed(
     systems: &impl Systems,
     args: &ArgMatches,
@@ -61,14 +53,6 @@ pub(crate) fn run_observed(
 
 /// Remove exactly the release keyed by name and namespace, without catalog selection.
 #[implements("FR-162-AC-13")]
-pub(crate) fn remove(
-    systems: &impl Systems,
-    args: &ArgMatches,
-    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
-) -> Result<ExitCode, HostError> {
-    remove_observed(systems, args, output, &mut |_| {})
-}
-
 pub(crate) fn remove_observed(
     systems: &impl Systems,
     args: &ArgMatches,

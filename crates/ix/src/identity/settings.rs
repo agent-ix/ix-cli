@@ -718,27 +718,7 @@ fn email_test_target(client: &Client<'_, impl Executor>) -> Result<EmailTestTarg
         .and_then(serde_json::Value::as_str)
         .filter(|revision| !revision.is_empty())
         .ok_or_else(Failure::protocol)?;
-    let generation = deployment
-        .pointer("/metadata/generation")
-        .and_then(serde_json::Value::as_i64)
-        .filter(|generation| *generation > 0)
-        .ok_or_else(Failure::protocol)?;
-    let observed_generation = deployment
-        .pointer("/status/observedGeneration")
-        .and_then(serde_json::Value::as_i64)
-        .filter(|observed| *observed > 0)
-        .ok_or_else(|| {
-            Failure::new(
-                Code::Unavailable,
-                "The identity deployment has not observed its current generation.",
-            )
-        })?;
-    if observed_generation != generation {
-        return Err(Failure::new(
-            Code::Unavailable,
-            "The identity deployment has not observed its current generation.",
-        ));
-    }
+    require_observed_generation(&deployment)?;
     let container = identity_container(&deployment)
         .map(|(name, _)| name.to_owned())
         .ok_or_else(|| {
@@ -747,41 +727,10 @@ fn email_test_target(client: &Client<'_, impl Executor>) -> Result<EmailTestTarg
                 "The identity settings container is unavailable.",
             )
         })?;
-    let replica_sets = list_items(client, "replicasets")?;
-    let mut current = replica_sets.into_iter().filter(|replica_set| {
-        replica_set
-            .pointer("/metadata/annotations/deployment.kubernetes.io~1revision")
-            .and_then(serde_json::Value::as_str)
-            == Some(revision)
-            && replica_set
-                .pointer("/metadata/ownerReferences")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|owners| {
-                    owners.iter().any(|owner| {
-                        owner.get("kind").and_then(serde_json::Value::as_str) == Some("Deployment")
-                            && owner.get("uid").and_then(serde_json::Value::as_str)
-                                == Some(deployment_uid)
-                    })
-                })
-            && identity_container(replica_set).is_some_and(|(name, _)| name == container)
-    });
-    let replica_set = current.next().ok_or_else(|| {
-        Failure::new(
-            Code::Unavailable,
-            "The current identity replica set is unavailable.",
-        )
-    })?;
-    if current.next().is_some() {
-        return Err(Failure::protocol());
-    }
-    let replica_set_uid = replica_set
-        .pointer("/metadata/uid")
-        .and_then(serde_json::Value::as_str)
-        .filter(|uid| !uid.is_empty())
-        .ok_or_else(Failure::protocol)?;
+    let replica_set_uid = current_replica_set(client, deployment_uid, revision, &container)?;
     let selected_pod = list_items(client, "pods")?
         .into_iter()
-        .filter(|pod| ready_pod_for_replica_set(pod, replica_set_uid, &container))
+        .filter(|pod| ready_pod_for_replica_set(pod, &replica_set_uid, &container))
         .min_by_key(|pod| {
             pod.pointer("/metadata/name")
                 .and_then(serde_json::Value::as_str)
@@ -812,6 +761,73 @@ fn email_test_target(client: &Client<'_, impl Executor>) -> Result<EmailTestTarg
         pod_uid,
         container,
     })
+}
+
+fn require_observed_generation(deployment: &serde_json::Value) -> Result<(), Failure> {
+    let generation = deployment
+        .pointer("/metadata/generation")
+        .and_then(serde_json::Value::as_i64)
+        .filter(|generation| *generation > 0)
+        .ok_or_else(Failure::protocol)?;
+    let observed_generation = deployment
+        .pointer("/status/observedGeneration")
+        .and_then(serde_json::Value::as_i64)
+        .filter(|observed| *observed > 0)
+        .ok_or_else(|| {
+            Failure::new(
+                Code::Unavailable,
+                "The identity deployment has not observed its current generation.",
+            )
+        })?;
+    if observed_generation != generation {
+        return Err(Failure::new(
+            Code::Unavailable,
+            "The identity deployment has not observed its current generation.",
+        ));
+    }
+    Ok(())
+}
+
+/// UID of the only replica set of this deployment revision that runs the container.
+fn current_replica_set(
+    client: &Client<'_, impl Executor>,
+    deployment_uid: &str,
+    revision: &str,
+    container: &str,
+) -> Result<String, Failure> {
+    let replica_sets = list_items(client, "replicasets")?;
+    let mut current = replica_sets.into_iter().filter(|replica_set| {
+        replica_set
+            .pointer("/metadata/annotations/deployment.kubernetes.io~1revision")
+            .and_then(serde_json::Value::as_str)
+            == Some(revision)
+            && replica_set
+                .pointer("/metadata/ownerReferences")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|owners| {
+                    owners.iter().any(|owner| {
+                        owner.get("kind").and_then(serde_json::Value::as_str) == Some("Deployment")
+                            && owner.get("uid").and_then(serde_json::Value::as_str)
+                                == Some(deployment_uid)
+                    })
+                })
+            && identity_container(replica_set).is_some_and(|(name, _)| name == container)
+    });
+    let replica_set = current.next().ok_or_else(|| {
+        Failure::new(
+            Code::Unavailable,
+            "The current identity replica set is unavailable.",
+        )
+    })?;
+    if current.next().is_some() {
+        return Err(Failure::protocol());
+    }
+    replica_set
+        .pointer("/metadata/uid")
+        .and_then(serde_json::Value::as_str)
+        .filter(|uid| !uid.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(Failure::protocol)
 }
 
 fn list_items(
@@ -1062,141 +1078,124 @@ fn read_forward_address(reader: &mut impl Read) -> Option<SocketAddr> {
     }
 }
 
+const fn email_failure() -> Failure {
+    Failure::new(Code::Failed, "Identity could not send the test email.")
+}
+
+/// Whether the socket operation can continue after a poll for cancellation.
+fn is_pending(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
+/// One request to the forwarded identity port, bounded by its deadline.
+struct TestEmail<'a, 'c, E: Executor> {
+    client: &'a Client<'c, E>,
+    deadline: Instant,
+}
+
+impl<E: Executor> TestEmail<'_, '_, E> {
+    /// Time that remains, unless the operator cancelled or the deadline passed.
+    fn remaining(&self) -> Result<Duration, Failure> {
+        self.client
+            .executor()
+            .check_cancelled()
+            .map_err(Failure::from)?;
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(email_failure());
+        }
+        Ok(remaining)
+    }
+
+    fn connect(&self, address: &SocketAddr) -> Result<TcpStream, Failure> {
+        let poll = Duration::from_millis(100);
+        let stream = loop {
+            match TcpStream::connect_timeout(address, self.remaining()?.min(poll)) {
+                Ok(stream) => break stream,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => return Err(email_failure()),
+            }
+        };
+        stream
+            .set_read_timeout(Some(poll))
+            .and_then(|()| stream.set_write_timeout(Some(poll)))
+            .map_err(|_| email_failure())?;
+        Ok(stream)
+    }
+
+    fn send(&self, stream: &mut TcpStream, mut bytes: &[u8]) -> Result<(), Failure> {
+        while !bytes.is_empty() {
+            self.remaining()?;
+            match stream.write(bytes) {
+                Ok(0) => return Err(email_failure()),
+                Ok(count) => bytes = bytes.get(count..).unwrap_or_default(),
+                Err(error) if is_pending(&error) => {}
+                Err(_) => return Err(email_failure()),
+            }
+        }
+        Ok(())
+    }
+
+    fn status_line(&self, stream: &mut TcpStream) -> Result<Vec<u8>, Failure> {
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            self.remaining()?;
+            match stream.read(&mut byte) {
+                Ok(0) => return Err(email_failure()),
+                Ok(_) => {
+                    line.push(byte[0]);
+                    if byte[0] == b'\n' {
+                        return Ok(line);
+                    }
+                    if line.len() > 1024 {
+                        return Err(email_failure());
+                    }
+                }
+                Err(error) if is_pending(&error) => {}
+                Err(_) => return Err(email_failure()),
+            }
+        }
+    }
+}
+
 fn post_test_email(
     client: &Client<'_, impl Executor>,
     address: SocketAddr,
     body: &[u8],
 ) -> Result<(), Failure> {
-    let deadline = Instant::now() + LIMIT;
-    let mut stream = loop {
-        client.executor().check_cancelled().map_err(Failure::from)?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(Failure::new(
-                Code::Failed,
-                "Identity could not send the test email.",
-            ));
-        }
-        match TcpStream::connect_timeout(&address, remaining.min(Duration::from_millis(100))) {
-            Ok(stream) => break stream,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(_) => {
-                return Err(Failure::new(
-                    Code::Failed,
-                    "Identity could not send the test email.",
-                ));
-            }
-        }
+    let email = TestEmail {
+        client,
+        deadline: Instant::now() + LIMIT,
     };
-    stream
-        .set_read_timeout(Some(Duration::from_millis(100)))
-        .and_then(|()| stream.set_write_timeout(Some(Duration::from_millis(100))))
-        .map_err(|_| Failure::new(Code::Failed, "Identity could not send the test email."))?;
+    let mut stream = email.connect(&address)?;
     let request = format!(
         "POST /internal/email/test HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    for chunk in [request.as_bytes(), body] {
-        let mut written = 0;
-        while written < chunk.len() {
-            client.executor().check_cancelled().map_err(Failure::from)?;
-            if Instant::now() >= deadline {
-                return Err(Failure::new(
-                    Code::Failed,
-                    "Identity could not send the test email.",
-                ));
-            }
-            match stream.write(&chunk[written..]) {
-                Ok(0) => {
-                    return Err(Failure::new(
-                        Code::Failed,
-                        "Identity could not send the test email.",
-                    ));
-                }
-                Ok(count) => written += count,
-                Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock
-                        || error.kind() == io::ErrorKind::TimedOut => {}
-                Err(_) => {
-                    return Err(Failure::new(
-                        Code::Failed,
-                        "Identity could not send the test email.",
-                    ));
-                }
-            }
-        }
+    email.send(&mut stream, request.as_bytes())?;
+    email.send(&mut stream, body)?;
+    if successful_http_status_line(&email.status_line(&mut stream)?) {
+        Ok(())
+    } else {
+        Err(email_failure())
     }
-    let mut status_line = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        client.executor().check_cancelled().map_err(Failure::from)?;
-        if Instant::now() >= deadline {
-            return Err(Failure::new(
-                Code::Failed,
-                "Identity could not send the test email.",
-            ));
-        }
-        match stream.read(&mut byte) {
-            Ok(0) => {
-                return Err(Failure::new(
-                    Code::Failed,
-                    "Identity could not send the test email.",
-                ));
-            }
-            Ok(_) => {
-                status_line.push(byte[0]);
-                if byte[0] == b'\n' {
-                    break;
-                }
-                if status_line.len() > 1024 {
-                    return Err(Failure::new(
-                        Code::Failed,
-                        "Identity could not send the test email.",
-                    ));
-                }
-            }
-            Err(error)
-                if error.kind() == io::ErrorKind::WouldBlock
-                    || error.kind() == io::ErrorKind::TimedOut => {}
-            Err(_) => {
-                return Err(Failure::new(
-                    Code::Failed,
-                    "Identity could not send the test email.",
-                ));
-            }
-        }
-    }
-    if !successful_http_status_line(&status_line) {
-        return Err(Failure::new(
-            Code::Failed,
-            "Identity could not send the test email.",
-        ));
-    }
-    Ok(())
 }
 
 fn successful_http_status_line(line: &[u8]) -> bool {
     let Some(line) = line.strip_suffix(b"\r\n") else {
         return false;
     };
-    let Some(version_end) = line.iter().position(|byte| *byte == b' ') else {
+    let mut parts = line.splitn(3, |byte| *byte == b' ');
+    let (Some(version), Some(status), Some(_reason)) = (parts.next(), parts.next(), parts.next())
+    else {
         return false;
     };
-    if !matches!(&line[..version_end], b"HTTP/1.0" | b"HTTP/1.1") {
-        return false;
-    }
-    let status_and_reason = &line[version_end + 1..];
-    let Some(status_end) = status_and_reason.iter().position(|byte| *byte == b' ') else {
-        return false;
-    };
-    let status = &status_and_reason[..status_end];
-    if status.len() != 3 || !status.iter().all(u8::is_ascii_digit) {
-        return false;
-    }
-    let status = (status[0] - b'0') as u16 * 100
-        + (status[1] - b'0') as u16 * 10
-        + (status[2] - b'0') as u16;
-    (200..300).contains(&status)
+    matches!(version, b"HTTP/1.0" | b"HTTP/1.1")
+        && matches!(status, [b'2', b'0'..=b'9', b'0'..=b'9'])
 }
 
 #[cfg(test)]
@@ -1254,67 +1253,7 @@ fn run_observed(
     }
     let mut settings = before.data.clone();
     let mut secrets = before_secrets.data.clone();
-    let mut reference = None;
-    let report = match request.command {
-        Command::EmailShow => email_report(&settings),
-        Command::EmailTest(_) => return Err(Failure::protocol()),
-        Command::ModeShow(setting) => {
-            let mut report = Report::new("Identity policy observed.");
-            report.field("Mode", setting.read(&settings).unwrap_or("(not set)"));
-            report
-        }
-        Command::SocialList => {
-            let mut report = Report::new("Social providers observed.");
-            for provider in providers(&settings)? {
-                report.field("Provider", provider.id);
-            }
-            report
-        }
-        Command::SocialShow(id) => social_report(&id, &settings, &secrets)?,
-        Command::EmailEnable(smtp) => {
-            let key = enable_email(smtp, &mut settings, &mut secrets, read)?;
-            reference = Some(CredentialReference::Smtp(key));
-            Report::new("Email delivery enabled.")
-        }
-        Command::EmailDisable => {
-            if RESET.read(&settings) == Some("email") {
-                return Err(Failure::new(
-                    Code::Policy,
-                    "Select another password reset mode before disabling email.",
-                ));
-            }
-            EMAIL.set(&mut settings, "false");
-            Report::new("Email delivery disabled.")
-        }
-        Command::ModeSet(setting, mode) => {
-            if setting.0 == RESET.0 && mode == "email" && EMAIL.read(&settings) != Some("true") {
-                return Err(Failure::new(
-                    Code::Policy,
-                    "Enable email before selecting email password resets.",
-                ));
-            }
-            setting.set(&mut settings, mode);
-            Report::new("Identity policy updated.")
-        }
-        Command::SocialAdd(provider, input) => {
-            reference = Some(add_social(
-                *provider,
-                input,
-                &mut settings,
-                &mut secrets,
-                read,
-            )?);
-            Report::new("Social provider saved.")
-        }
-        Command::SocialRemove(id) => {
-            let mut current = providers(&settings)?;
-            current.retain(|provider| provider.id != id);
-            set_providers(&mut settings, &current)?;
-            let mut report = Report::new("Social provider removed.");
-            report.field("Credential cleanup", "deferred");
-            report
-        }
-    };
+    let (report, reference) = execute(request.command, &mut settings, &mut secrets, read)?;
     if mutates {
         apply_settings(
             store,
@@ -1330,6 +1269,71 @@ fn run_observed(
         )?;
     }
     Ok(report)
+}
+
+/// Read or change the captured settings and name the credential that a change refers to.
+fn execute(
+    command: Command,
+    settings: &mut Values,
+    secrets: &mut Values,
+    read: impl FnOnce() -> Result<Zeroizing<String>, Failure>,
+) -> Result<(Report, Option<CredentialReference>), Failure> {
+    let mut reference = None;
+    let report = match command {
+        Command::EmailShow => email_report(settings),
+        Command::EmailTest(_) => return Err(Failure::protocol()),
+        Command::ModeShow(setting) => {
+            let mut report = Report::new("Identity policy observed.");
+            report.field("Mode", setting.read(settings).unwrap_or("(not set)"));
+            report
+        }
+        Command::SocialList => {
+            let mut report = Report::new("Social providers observed.");
+            for provider in providers(settings)? {
+                report.field("Provider", provider.id);
+            }
+            report
+        }
+        Command::SocialShow(id) => social_report(&id, settings, secrets)?,
+        Command::EmailEnable(smtp) => {
+            let key = enable_email(smtp, settings, secrets, read)?;
+            reference = Some(CredentialReference::Smtp(key));
+            Report::new("Email delivery enabled.")
+        }
+        Command::EmailDisable => {
+            if RESET.read(settings) == Some("email") {
+                return Err(Failure::new(
+                    Code::Policy,
+                    "Select another password reset mode before disabling email.",
+                ));
+            }
+            EMAIL.set(settings, "false");
+            Report::new("Email delivery disabled.")
+        }
+        Command::ModeSet(setting, mode) => {
+            if setting.0 == RESET.0 && mode == "email" && EMAIL.read(settings) != Some("true") {
+                return Err(Failure::new(
+                    Code::Policy,
+                    "Enable email before selecting email password resets.",
+                ));
+            }
+            setting.set(settings, mode);
+            Report::new("Identity policy updated.")
+        }
+        Command::SocialAdd(provider, input) => {
+            reference = Some(add_social(*provider, input, settings, secrets, read)?);
+            Report::new("Social provider saved.")
+        }
+        Command::SocialRemove(id) => {
+            let mut current = providers(settings)?;
+            current.retain(|provider| provider.id != id);
+            set_providers(settings, &current)?;
+            let mut report = Report::new("Social provider removed.");
+            report.field("Credential cleanup", "deferred");
+            report
+        }
+    };
+    Ok((report, reference))
 }
 
 struct CredentialUpdate<'a> {
@@ -2014,17 +2018,14 @@ mod tests {
         Ok(())
     }
 
+    /// Request line and body that the server received.
+    type Received = std::thread::JoinHandle<io::Result<(String, Vec<u8>)>>;
+
     fn request_server(
         status: &'static str,
         location: Option<String>,
         response_body: &'static str,
-    ) -> Result<
-        (
-            SocketAddr,
-            std::thread::JoinHandle<io::Result<(String, Vec<u8>)>>,
-        ),
-        io::Error,
-    > {
+    ) -> io::Result<(SocketAddr, Received)> {
         use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 
         let listener = TcpListener::bind(("127.0.0.1", 0))?;

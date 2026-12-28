@@ -190,6 +190,10 @@ impl Host {
 }
 
 impl Executor for Host {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the fixture enumerates the exact provider argv surface"
+    )]
     fn execute(&self, request: CommandRequest<'_>) -> Result<CommandResult, Error> {
         let args = request
             .args

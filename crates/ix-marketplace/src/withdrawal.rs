@@ -196,7 +196,7 @@ impl std::fmt::Display for Withdrawal {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used)]
 mod tests {
     use ix_trace_rs::trace;
     use serde_json::json;

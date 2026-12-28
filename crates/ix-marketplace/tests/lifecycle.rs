@@ -3,7 +3,7 @@
 
 //! Scoped installer integration through local catalogs and real storage.
 #![cfg(unix)]
-#![allow(clippy::panic, clippy::unwrap_used)]
+#![allow(clippy::indexing_slicing, clippy::panic, clippy::unwrap_used)]
 
 #[path = "lifecycle/authority.rs"]
 mod authority;
