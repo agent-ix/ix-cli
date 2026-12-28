@@ -2211,9 +2211,10 @@ fn a_profile_preview_apply_and_exact_removal_share_the_verified_k3d_authority() 
     let removal_writes = fixture.api.take_writes();
     assert!(
         removal_writes.iter().any(|write| {
-            write.starts_with("DELETE ") && write.contains("/namespaces/apps/deployments/api")
+            write.starts_with("DELETE ")
+                && write.contains("/namespaces/apps/secrets/sh.helm.release.v1.api.v1")
         }),
-        "release removal did not delete stored apps/api: {removal_writes:?}"
+        "release removal did not delete the exact apps/api Helm release record: {removal_writes:?}"
     );
     assert!(locked(&fixture.observed_api_contexts).len() > apply_context_count);
 
