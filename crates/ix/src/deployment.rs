@@ -1376,15 +1376,6 @@ mod cluster_data_tests {
         assert_ne!(k3d, kind);
     }
 
-    #[test]
-    fn k3d_values_root_is_separate_from_kind_cluster_values() {
-        let config = Path::new("/config/ix");
-        let k3d = config.join("clusters/k3d/lab");
-        let kind = values_root(config, "k3d-lab", true);
-        assert_eq!(kind, config.join("clusters/k3d-lab"));
-        assert_ne!(k3d, kind);
-    }
-
     #[trace("FR-184-AC-6")]
     #[test]
     fn a_public_address_of_the_cluster_names_its_host_port() -> Result<(), ix_cluster::Error> {
