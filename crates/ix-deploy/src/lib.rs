@@ -10,6 +10,7 @@ mod credentials;
 mod effects;
 mod error;
 mod gate;
+mod grant;
 mod helm;
 mod image;
 mod kube;

@@ -35,7 +35,7 @@ fn endpoint<T>(api: &Api, work: impl FnOnce(&Path) -> Outcome<T>) -> Outcome<(T,
         release: release.clone(),
         workload: None,
         bundled: false,
-        operator: false,
+        grant: None,
     };
     let mut scope = RenderScope::new(binding, RenderMode::Uninstall);
     scope.collect(
@@ -252,7 +252,7 @@ fn a_render_names_its_images_unless_a_pod_reads_the_registry_on_every_start() ->
                 release,
                 workload: None,
                 bundled: false,
-                operator: false,
+                grant: None,
             },
             RenderMode::Install,
         );

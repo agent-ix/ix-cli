@@ -140,7 +140,8 @@ impl Document {
             .iter()
             .find(|(served, known, _)| Some(*served) == version && Some(*known) == kind);
         if let Some((version, _, plural)) = cluster {
-            return format!("/apis/{version}/{plural}");
+            let root = if *version == "v1" { "api" } else { "apis" };
+            return format!("/{root}/{version}/{plural}");
         }
         KINDS
             .iter()

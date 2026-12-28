@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 use crate::error::{conflict, invalid, unavailable};
+use crate::grant::Grant;
 use crate::makefile::LoadedImages;
-use crate::operator;
 use crate::render::Binding;
 use crate::{
     CredentialRequirement, DeployError, DeployErrorCode, EffectOwner, HelmUpgrade, NodeLoad,
@@ -116,6 +116,8 @@ pub struct DesiredRelease {
     pub(crate) local_build: Option<LocalBuild>,
     pub(crate) refresh_dependencies: bool,
     pub(crate) source: bool,
+    /// Objects that this release with this chart may hold beside its workload namespace.
+    pub(crate) grant: Option<Grant>,
     pub(crate) provenance: String,
     pub(crate) workload_namespace: Namespace,
     pub(crate) child_rows: Vec<ChildPreview>,
@@ -176,7 +178,7 @@ impl DesiredRelease {
             release: self.key.clone(),
             workload: Some(self.workload_namespace.clone()),
             bundled: !self.source,
-            operator: self.authority.is_none() && operator::eligible(&self.key),
+            grant: self.grant.filter(|_| self.authority.is_none()),
         }
     }
 

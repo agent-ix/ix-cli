@@ -24,7 +24,7 @@ fn guarded_helm_refuses_before_writing_private_configuration()
         release: release.clone(),
         workload: None,
         bundled: false,
-        operator: false,
+        grant: None,
     };
     let mut scope = RenderScope::new(binding, RenderMode::Uninstall);
     scope.collect(b"---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: settings\n")?;

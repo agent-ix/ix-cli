@@ -19,12 +19,15 @@ use ix_trace_rs::implements;
 use serde::Deserialize;
 
 use crate::error::{conflict, invalid, unavailable};
+use crate::grant::Grant;
 use crate::plan::SourceBuild;
 use crate::values::{MAX_INPUT, decode, read_bounded};
 use crate::{
     ChildPreview, DeployError, DesiredRelease, Plan, ReleaseKey, ReleaseName, RenderScope, Values,
 };
 
+/// Organization whose registry charts may carry a capability of `crate::grant`.
+const FIRST_PARTY: &str = "agent-ix";
 const MAX_ENTRIES: usize = 2048;
 const MAX_UNPACKED: u64 = 32 * 1024 * 1024;
 
@@ -275,6 +278,9 @@ fn make_release(
         package.site,
         options,
     )?;
+    if pin.organization.as_str() == FIRST_PARTY && !package.anonymous_public {
+        release.grant = Grant::of(&release.key);
+    }
     if let Some(pending) = &mut release.pending_image {
         pending.anonymous_public = package.anonymous_public;
     }
@@ -424,6 +430,7 @@ fn release(
         local_build: None,
         refresh_dependencies: false,
         source: false,
+        grant: None,
         provenance: artifact.provenance,
         workload_namespace: workloads,
         child_rows: rows,
