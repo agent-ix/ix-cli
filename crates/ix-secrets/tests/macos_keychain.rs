@@ -13,10 +13,10 @@
 //! read. A killed run does not reach that check; it relies on the private `HOME`
 //! keeping every selection away from the real settings.
 //!
-//! macOS asks the user before Rust reads an item that npm created. A person answers that
-//! dialog unless `IX_TEST_KEYCHAIN_APPROVER` names the compiled
-//! `support/keychain_approve.rs`. That program makes the "Always Allow" change to each npm
-//! item, and dialogs are disabled in this process, so a missing approval fails the test.
+//! macOS asks the user before a program reads an item that another one created. A person
+//! answers that dialog unless `IX_TEST_KEYCHAIN_APPROVER` names the compiled
+//! `support/keychain_approve.rs`. That program makes the "Always Allow" change to one item
+//! at a time, and dialogs are disabled in this process, so a missing approval fails the test.
 
 #![cfg(target_os = "macos")]
 
@@ -347,24 +347,34 @@ impl Fixture {
             .output()
     }
 
-    /// Answers the access dialog for one npm item, after checking that macOS would ask.
-    fn approve(&self, approver: &Path, account: &str) -> Result<()> {
-        let address = CredentialAddress::Legacy(LegacyId::try_new(account)?);
-        assert_eq!(
-            SystemKeyring
-                .get(&address)
-                .map_err(|error| error.code())
-                .err(),
-            Some(SecretsErrorCode::KeyringLocked),
-            "Rust must be refused the npm item before approval"
-        );
+    /// Answers the access dialog of one item for one program, as "Always Allow" does.
+    fn approve(&self, account: &str, program: &Path) -> Result<()> {
+        let Some(approver) = &self.approver else {
+            return Ok(());
+        };
         let output = Command::new(approver)
             .arg(&self.keychain)
             .args([PASSWORD, SERVICE, account])
-            .arg(std::env::current_exe()?)
+            .arg(program)
             .output()?;
-        eprint!("{}", checked(&output, "approve Rust access")?);
+        eprint!("{}", checked(&output, "approve access")?);
         Ok(())
+    }
+
+    /// Admits Rust to an item of another program, after checking that macOS refuses it.
+    fn approve_rust(&self, account: &str) -> Result<()> {
+        if self.approver.is_some() {
+            let address = CredentialAddress::Legacy(LegacyId::try_new(account)?);
+            assert_eq!(
+                SystemKeyring
+                    .get(&address)
+                    .map_err(|error| error.code())
+                    .err(),
+                Some(SecretsErrorCode::KeyringLocked),
+                "macOS must refuse Rust the item of another program before approval"
+            );
+        }
+        self.approve(account, &std::env::current_exe()?)
     }
 
     fn roundtrip(&self) -> Result<()> {
@@ -386,6 +396,9 @@ impl Fixture {
             &["-A", "-w", "test-tool-control"],
         )?;
         checked(&control_output, "seed explicit control item")?;
+        // Its partition list still admits only Apple tools.
+        self.approve_rust(control)?;
+        self.approve(control, &self.node)?;
         let control_address = CredentialAddress::Legacy(LegacyId::try_new(control)?);
         self.verify_scope()?;
         assert_eq!(
@@ -412,10 +425,8 @@ impl Fixture {
             "npm-created item is absent in the named Keychain: {}",
             String::from_utf8_lossy(&physical.stderr)
         );
-        if let Some(approver) = &self.approver {
-            self.approve(approver, account)?;
-            self.approve(approver, sibling)?;
-        }
+        self.approve_rust(account)?;
+        self.approve_rust(sibling)?;
         self.verify_scope()?;
         assert_eq!(
             SystemKeyring
