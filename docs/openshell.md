@@ -246,6 +246,22 @@ helm status "$RELEASE" --kubeconfig "$LAB/kubeconfig" --kube-context "$KUBE_CONT
 helm history "$RELEASE" --kubeconfig "$LAB/kubeconfig" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE"
 ```
 
+To remove exactly that release, keep the same selector and kubeconfig set,
+then run:
+
+```sh
+ix local release remove "$RELEASE" --namespace "$NAMESPACE" --json
+helm status "$RELEASE" --kubeconfig "$KUBECONFIG" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE"
+```
+
+Confirm the removal receipt and that Helm reports the named release is absent.
+When the disposable K3d cluster is no longer needed, clean up that separate
+cluster explicitly:
+
+```sh
+k3d cluster delete "$IX_K3D_CLUSTER_NAME"
+```
+
 Record the healthy Helm revision and run the workload's documented health
 check before accepting the deployment. For an OpenShell gateway, use
 `openshell status --gateway openshell-k8s` after registering the Kubernetes
