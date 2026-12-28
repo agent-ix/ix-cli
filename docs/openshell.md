@@ -86,12 +86,13 @@ overrides so the test below checks the defaults themselves:
 KUBECONFIG=/path/to/disposable/kubeconfig
 KUBE_CONTEXT=the-disposable-cluster-context
 kubectl --kubeconfig "$KUBECONFIG" config get-contexts "$KUBE_CONTEXT"
-helm upgrade --install openshell \
+helm install openshell \
   oci://ghcr.io/nvidia/openshell/helm-chart \
   --version 0.1.9 \
   --kubeconfig "$KUBECONFIG" \
   --kube-context "$KUBE_CONTEXT" \
   --namespace openshell \
+  --create-namespace \
   --wait
 ```
 
