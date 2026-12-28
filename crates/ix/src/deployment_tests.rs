@@ -350,6 +350,7 @@ pub(super) struct Fixture {
     target: Option<Target>,
     kubeconfig: Option<PathBuf>,
     observed_authorities: Mutex<Vec<String>>,
+    observed_api_contexts: Mutex<Vec<String>>,
 }
 
 impl Systems for Fixture {
@@ -385,8 +386,15 @@ impl Systems for Fixture {
         self.connect(work)
     }
 
-    fn api(&self, _: &Context) -> Result<Box<dyn KubernetesApi>, ix_cluster::Error> {
+    fn api(&self, context: &Context) -> Result<Box<dyn KubernetesApi>, ix_cluster::Error> {
         self.reached.fetch_add(1, Ordering::Relaxed);
+        if self.target.is_some() {
+            locked(&self.observed_api_contexts).push(format!(
+                "{}|{}",
+                context.name(),
+                context.server(),
+            ));
+        }
         Ok(Box::new(self.api.clone()))
     }
 
@@ -415,6 +423,7 @@ impl Fixture {
             target: None,
             kubeconfig: None,
             observed_authorities: Mutex::default(),
+            observed_api_contexts: Mutex::default(),
         })
     }
 
@@ -2151,7 +2160,19 @@ fn a_profile_preview_apply_and_exact_removal_share_the_verified_k3d_authority() 
         super::run_observed(&fixture, &preview_args, output, &mut |_| {})
     });
     assert_eq!(preview?, ExitCode::SUCCESS, "{preview_json}{preview_err}");
-    assert!(preview_json.contains("api"), "{preview_json}");
+    let preview: Value = serde_json::from_str(&preview_json)?;
+    let rows = preview.as_array().ok_or("preview must be an array")?;
+    for name in ["api", "store"] {
+        assert!(
+            rows.iter().any(|row| {
+                row.pointer("/key/name").and_then(Value::as_str) == Some(name)
+                    && row.pointer("/key/namespace").and_then(Value::as_str) == Some("apps")
+            }),
+            "preview did not bind apps/{name}: {preview_json}"
+        );
+    }
+    assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
+    assert!(locked(&fixture.observed_api_contexts).is_empty());
 
     let apply_args = fixture.parse(&[
         "local",
@@ -2164,6 +2185,10 @@ fn a_profile_preview_apply_and_exact_removal_share_the_verified_k3d_authority() 
         Streams::capture(|output| super::run_observed(&fixture, &apply_args, output, &mut |_| {}));
     assert_eq!(apply?, ExitCode::SUCCESS, "{apply_json}{apply_err}");
     assert!(apply_json.contains("api"), "{apply_json}");
+    let apply_writes = fixture.api.take_writes();
+    assert_ne!(apply_writes, [] as [String; 0]);
+    let apply_context_count = locked(&fixture.observed_api_contexts).len();
+    assert_ne!(apply_context_count, 0);
 
     let remove_args = fixture.parse(&[
         "local",
@@ -2182,13 +2207,28 @@ fn a_profile_preview_apply_and_exact_removal_share_the_verified_k3d_authority() 
         remove_json.to_ascii_lowercase().contains("removed"),
         "{remove_json}"
     );
+    assert!(remove_json.contains("apps/api"), "{remove_json}");
+    let removal_writes = fixture.api.take_writes();
+    assert!(
+        removal_writes.iter().any(|write| {
+            write.starts_with("DELETE ") && write.contains("/namespaces/apps/deployments/api")
+        }),
+        "release removal did not delete stored apps/api: {removal_writes:?}"
+    );
+    assert!(locked(&fixture.observed_api_contexts).len() > apply_context_count);
 
     let authority = "lab|k3d-lab|https://127.0.0.1:41627";
     assert_eq!(
         *locked(&fixture.observed_authorities),
         vec![authority.to_owned(); 3],
     );
-    assert_ne!(fixture.api.take_writes(), [] as [String; 0]);
+    assert!(
+        locked(&fixture.observed_api_contexts)
+            .iter()
+            .all(|context| context == "k3d-lab|https://127.0.0.1:41627"),
+        "apply/removal used a different API context: {:?}",
+        *locked(&fixture.observed_api_contexts)
+    );
     Ok(())
 }
 
