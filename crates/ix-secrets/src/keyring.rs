@@ -240,6 +240,10 @@ mod native {
     #[cfg(target_os = "macos")]
     use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
 
+    /// `errSecItemNotFound` of `SecBase.h`.
+    #[cfg(target_os = "macos")]
+    const ITEM_NOT_FOUND: i32 = -25300;
+
     pub(super) struct Native;
 
     impl CredentialBackend for Native {
@@ -277,12 +281,12 @@ mod native {
         }
 
         fn delete(&self, scope: &AppScope, key: &SecretKey) -> Result<DeleteStatus, SecretError> {
-            #[cfg(target_os = "macos")]
-            let deleted = remove(scope, key).map_err(keyring::macos::decode_error);
-            #[cfg(target_os = "windows")]
-            let deleted = entry(scope, key)?.delete_credential();
-            match deleted {
-                Ok(()) => Ok(DeleteStatus::Deleted),
+            match entry(scope, key)?.delete_credential() {
+                Ok(()) => {
+                    #[cfg(target_os = "macos")]
+                    confirm_deleted(scope, key)?;
+                    Ok(DeleteStatus::Deleted)
+                }
                 Err(keyring::Error::NoEntry) => Ok(DeleteStatus::AlreadyAbsent),
                 Err(error) => Err(map(&error)),
             }
@@ -304,8 +308,6 @@ mod native {
         key: &SecretKey,
         value: &SecretValue,
     ) -> security_framework::base::Result<()> {
-        // `errSecItemNotFound` of `SecBase.h`.
-        const ITEM_NOT_FOUND: i32 = -25300;
         let (service, account) = (scope.as_str(), key.as_str());
         let value = value.expose_secret().as_bytes();
         let keychain = SecKeychain::default_for_domain(SecPreferencesDomain::User)?;
@@ -318,22 +320,28 @@ mod native {
         }
     }
 
-    /// Deletes the item once macOS has let this program read it.
+    /// Fails if the item is still there after a deletion.
     ///
-    /// The crate's own deletion discards the status of the deletion itself, and so reports
-    /// an item as deleted that a read-only Keychain keeps.
+    /// The crate discards the status of the deletion itself, which a read-only Keychain
+    /// rejects. This looks the item up without its value, so macOS does not ask the user.
     #[cfg(target_os = "macos")]
     #[implements("FR-079-AC-4")]
-    fn remove(scope: &AppScope, key: &SecretKey) -> security_framework::base::Result<()> {
-        let (service, account) = (scope.as_str(), key.as_str());
-        let keychain = SecKeychain::default_for_domain(SecPreferencesDomain::User)?;
-        keychain.find_generic_password(service, account)?;
-        ItemSearchOptions::new()
-            .keychains(&[keychain])
-            .class(ItemClass::generic_password())
-            .service(service)
-            .account(account)
-            .delete()
+    fn confirm_deleted(scope: &AppScope, key: &SecretKey) -> Result<(), SecretError> {
+        let found =
+            SecKeychain::default_for_domain(SecPreferencesDomain::User).and_then(|keychain| {
+                ItemSearchOptions::new()
+                    .keychains(&[keychain])
+                    .class(ItemClass::generic_password())
+                    .service(scope.as_str())
+                    .account(key.as_str())
+                    .load_refs(true)
+                    .search()
+            });
+        match found {
+            Ok(_) => Err(SecretError::Unavailable),
+            Err(error) if error.code() == ITEM_NOT_FOUND => Ok(()),
+            Err(error) => Err(map(&keyring::macos::decode_error(error))),
+        }
     }
 
     pub(super) fn map(error: &keyring::Error) -> SecretError {
