@@ -173,12 +173,15 @@ impl DesiredRelease {
     }
 
     /// Authority for the documents that this release renders or recorded.
+    #[implements("FR-19491-AC-4")]
     pub(crate) fn binding(&self) -> Binding {
         Binding {
             release: self.key.clone(),
             workload: Some(self.workload_namespace.clone()),
             bundled: !self.source,
-            grant: self.grant.filter(|_| self.authority.is_none()),
+            grant: self
+                .grant
+                .filter(|grant| self.authority.is_none() || *grant == Grant::OpenShell),
         }
     }
 

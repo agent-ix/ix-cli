@@ -326,6 +326,11 @@ impl RenderScope {
         references
             .iter()
             .map(|(namespace, name)| (namespace.as_str(), name.as_str()))
+            .filter(|(namespace, name)| {
+                !(kind == "Secret"
+                    && self.binding.grant == Some(Grant::OpenShell)
+                    && openshell::prerequisite_secret(namespace, name))
+            })
             .find(|reference| !created.contains(reference))
     }
 
@@ -408,6 +413,15 @@ impl RenderScope {
                 Err(differs())
             }
             Membership::Unlisted if foreign => Err(outside()),
+            Membership::Unlisted
+                if key.is_access() && self.binding.grant == Some(Grant::OpenShell) =>
+            {
+                Err(invalid(format!(
+                    "The OpenShell chart requests an unlisted {} {}.",
+                    key.kind(),
+                    key.qualified_name()
+                )))
+            }
             Membership::Unlisted if key.is_access() => Err(unclassified()),
             Membership::Exact | Membership::Unlisted | Membership::Differs => Ok(key),
         }

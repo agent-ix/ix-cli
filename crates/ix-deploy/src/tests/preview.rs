@@ -50,6 +50,11 @@ fn openshell_preview_refuses_missing_agent_sandbox_discovery() -> Test {
     project(root.path(), "demo")?;
     let plan = source(root.path(), &["demo"], None)?.map_releases(|mut release| {
         release.grant = Some(crate::grant::Grant::OpenShell);
+        release.authority = Some(Box::new(()));
+        assert_eq!(
+            release.binding().grant,
+            Some(crate::grant::Grant::OpenShell)
+        );
         Ok(release)
     })?;
     let provider = Provider::rendering(config("settings", "wanted"));

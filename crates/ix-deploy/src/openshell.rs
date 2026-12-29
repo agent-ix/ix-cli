@@ -23,6 +23,19 @@ pub(crate) fn eligible(release: &ReleaseKey) -> bool {
     release.name().as_str() == NAME && release.namespace().as_str() == NAME
 }
 
+/// The pinned gateway consumes only these administrator-provisioned inputs.
+#[implements("FR-19491-AC-4")]
+pub(crate) fn prerequisite_secret(namespace: &str, name: &str) -> bool {
+    namespace == NAME
+        && matches!(
+            name,
+            "openshell-server-tls"
+                | "openshell-client-tls"
+                | "openshell-jwt-keys"
+                | "openshell-credential-storage-key-encryption-key"
+        )
+}
+
 fn access_name(key: &ObjectKey) -> bool {
     key.api_version() == "rbac.authorization.k8s.io/v1"
         && key.namespace().map(Namespace::as_str) == Some(NAME)
