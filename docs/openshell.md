@@ -184,6 +184,25 @@ Set `PROFILE` to the module's qualified profile name, such as
 managed machine, ask the administrator to check the exact profile and
 artifact against the [settings matrix](local-profiles.md#managed-settings-matrix).
 
+### OpenShell 0.1.9 managed profile
+
+Use the verified `openshell-0.1.9.tgz` wrapper attached to the private
+[AGE-2404 review record](https://linear.app/issue/AGE-2404#comment-0af77d8e).
+Its archive SHA-256 is
+`b82f2d212fdcee24319559e73faeaf638ae36429cfd8376b0ea7b1b11d22a69f`.
+Use the exact archive as the server chart in the installed module.
+
+The administrator pins the module receipt's artifact digest, the chart,
+the profile defaults, the image tag and the settings in the machine policy.
+Use `openshell` for the release and namespace. The reviewed defaults select
+the stock gateway images and disable `helm-chart.rbac.clusterScoped.create`
+and `helm-chart.pkiInitJob.enabled`. The cluster administrator installs the
+Agent Sandbox API and controller, the upstream cluster-scoped OpenShell
+roles, and the TLS, JWT and credential-storage prerequisites separately.
+The packaged release admits the stock peer and sandbox Role and RoleBinding
+pairs. Keep the administrator-owned prerequisite Secrets separate from
+the module and values. A managed profile refuses site values.
+
 Open a dedicated shell and create a temporary lab directory. Use this
 config root for every ix command below. Confirm the first module list is
 empty before linking.
