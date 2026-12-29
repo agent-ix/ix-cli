@@ -1,0 +1,59 @@
+{
+  "id": "swm1445-claude",
+  "display_name": "Claude Code API key",
+  "description": "SWM-1445 minimum read or inference route for Claude Code API key",
+  "category": "agent",
+  "inference_capable": true,
+  "credentials": [
+    {
+      "name": "api_key",
+      "env_vars": [
+        "ANTHROPIC_API_KEY"
+      ],
+      "required": true,
+      "auth_style": "header",
+      "header_name": "x-api-key"
+    }
+  ],
+  "discovery": {
+    "credentials": [
+      "api_key"
+    ]
+  },
+  "endpoints": [
+    {
+      "host": "api.anthropic.com",
+      "port": 443,
+      "path": "/v1/messages",
+      "protocol": "rest",
+      "enforcement": "enforce",
+      "rules": [
+        {
+          "allow": {
+            "method": "POST",
+            "path": "/v1/messages"
+          }
+        }
+      ]
+    },
+    {
+      "host": "api.anthropic.com",
+      "port": 443,
+      "path": "/v1/messages/count_tokens",
+      "protocol": "rest",
+      "enforcement": "enforce",
+      "rules": [
+        {
+          "allow": {
+            "method": "POST",
+            "path": "/v1/messages/count_tokens"
+          }
+        }
+      ]
+    }
+  ],
+  "binaries": [
+    "/usr/bin/claude",
+    "/usr/local/bin/claude"
+  ]
+}

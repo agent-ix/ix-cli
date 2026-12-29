@@ -1,0 +1,73 @@
+{
+  "id": "swm1445-notion",
+  "display_name": "Notion",
+  "description": "SWM-1445 minimum read or inference route for Notion",
+  "category": "knowledge",
+  "credentials": [
+    {
+      "name": "access_token",
+      "env_vars": [
+        "NOTION_TOKEN"
+      ],
+      "required": true,
+      "auth_style": "bearer",
+      "header_name": "authorization"
+    }
+  ],
+  "discovery": {
+    "credentials": [
+      "access_token"
+    ]
+  },
+  "endpoints": [
+    {
+      "host": "api.notion.com",
+      "port": 443,
+      "path": "/v1/pages/**",
+      "protocol": "rest",
+      "enforcement": "enforce",
+      "rules": [
+        {
+          "allow": {
+            "method": "GET",
+            "path": "/v1/pages/**"
+          }
+        }
+      ]
+    },
+    {
+      "host": "api.notion.com",
+      "port": 443,
+      "path": "/v1/blocks/**",
+      "protocol": "rest",
+      "enforcement": "enforce",
+      "rules": [
+        {
+          "allow": {
+            "method": "GET",
+            "path": "/v1/blocks/**"
+          }
+        }
+      ]
+    },
+    {
+      "host": "api.notion.com",
+      "port": 443,
+      "path": "/v1/search",
+      "protocol": "rest",
+      "enforcement": "enforce",
+      "rules": [
+        {
+          "allow": {
+            "method": "POST",
+            "path": "/v1/search"
+          }
+        }
+      ]
+    }
+  ],
+  "binaries": [
+    "/usr/bin/notion",
+    "/usr/local/bin/notion"
+  ]
+}
