@@ -265,6 +265,12 @@ check before accepting the deployment. For an OpenShell gateway, use
 `openshell status --gateway openshell-k8s` after registering the Kubernetes
 gateway as described above.
 
+## Install saved-login profiles
+
+After registering the gateway, [import the reviewed provider profiles](./openshell/saved-logins.md#import-the-profiles)
+into the selected workspace. The owner registers each login separately with
+OpenShell.
+
 ## Upgrade and roll back
 
 Stage the upgrade in a separate directory such as `./module-next`.
@@ -306,7 +312,13 @@ again. Restore application data separately when required by the workload.
 helm rollback "$RELEASE" "$REVISION" --kubeconfig "$LAB/kubeconfig" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" --wait
 ```
 
+For an OpenShell gateway with saved logins, [verify credential and policy persistence](./openshell/saved-logins.md#verify-restart-and-upgrade)
+after restart, upgrade and recovery.
+
 ## Withdraw access and remove the profile
+
+[Remove saved OpenShell logins](./openshell/saved-logins.md#remove-saved-logins)
+before retiring the gateway release.
 
 Use `ix modules authority --json` to identify the artifact digest. To
 disable trust for that artifact, review and approve

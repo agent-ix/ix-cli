@@ -1,0 +1,43 @@
+{
+  "id": "swm1445-github",
+  "display_name": "GitHub",
+  "description": "SWM-1445 minimum read or inference route for GitHub",
+  "category": "source_control",
+  "credentials": [
+    {
+      "name": "token",
+      "env_vars": [
+        "GITHUB_TOKEN"
+      ],
+      "required": true,
+      "auth_style": "bearer",
+      "header_name": "authorization"
+    }
+  ],
+  "discovery": {
+    "credentials": [
+      "token"
+    ]
+  },
+  "endpoints": [
+    {
+      "host": "api.github.com",
+      "port": 443,
+      "path": "/repos/**",
+      "protocol": "rest",
+      "enforcement": "enforce",
+      "rules": [
+        {
+          "allow": {
+            "method": "GET",
+            "path": "/repos/**"
+          }
+        }
+      ]
+    }
+  ],
+  "binaries": [
+    "/usr/bin/gh",
+    "/usr/local/bin/gh"
+  ]
+}

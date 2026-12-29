@@ -94,4 +94,5 @@ description: "Index of artifacts in this directory."
 * [FR-215 Admit the scoped operator objects of the auth chart](./FR-215-admit-scoped-operator-chart-objects.md)
 * [FR-216 Supply the cluster programs that a machine lacks](./FR-216-supply-cluster-tools.md)
 * [FR-217 Admit the shared objects of the default data and build charts](./FR-217-admit-shared-objects-of-default-charts.md)
+* [FR-19491 Provision OpenShell provider profiles](./FR-19491-provision-openshell-provider-profiles.md)
 * [auth: ix local auth — Command Suite & Namespace Contract](./auth.md)

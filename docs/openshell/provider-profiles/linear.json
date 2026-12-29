@@ -1,0 +1,42 @@
+{
+  "id": "swm1445-linear",
+  "display_name": "Linear OAuth",
+  "description": "SWM-1445 minimum read or inference route for Linear OAuth",
+  "category": "data",
+  "credentials": [
+    {
+      "name": "access_token",
+      "env_vars": [
+        "LINEAR_ACCESS_TOKEN"
+      ],
+      "required": true,
+      "auth_style": "bearer",
+      "header_name": "authorization"
+    }
+  ],
+  "discovery": {
+    "credentials": [
+      "access_token"
+    ]
+  },
+  "endpoints": [
+    {
+      "host": "api.linear.app",
+      "port": 443,
+      "path": "/graphql",
+      "protocol": "graphql",
+      "enforcement": "enforce",
+      "rules": [
+        {
+          "allow": {
+            "operation_type": "query"
+          }
+        }
+      ]
+    }
+  ],
+  "binaries": [
+    "/usr/bin/linear",
+    "/usr/local/bin/linear"
+  ]
+}
