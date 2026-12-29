@@ -44,6 +44,43 @@ fn config(name: &str, value: &str) -> String {
 }
 
 #[test]
+#[trace("FR-19491-AC-5")]
+fn openshell_preview_refuses_missing_agent_sandbox_discovery() -> Test {
+    let root = TempDir::new()?;
+    project(root.path(), "demo")?;
+    let plan = source(root.path(), &["demo"], None)?.map_releases(|mut release| {
+        release.grant = Some(crate::grant::Grant::OpenShell);
+        release.authority = Some(Box::new(()));
+        assert_eq!(
+            release.binding().grant,
+            Some(crate::grant::Grant::OpenShell)
+        );
+        Ok(release)
+    })?;
+    let provider = Provider::rendering(config("settings", "wanted"));
+    let lock_root = root.path().join("locks");
+    let cluster = Cluster::connect(
+        &provider,
+        Target::try_new(Some("example".as_ref()))?,
+        Environment {
+            docker_context: None,
+            docker_host: Some("unix:///synthetic/docker.sock".as_ref()),
+            kubeconfig: None,
+            lock_root: &lock_root,
+        },
+    )?;
+    let bound = cluster.deployment_context()?;
+    let api = crate::synthetic::Api::new();
+    let error = Helm::new(&provider)
+        .preview_verified(bound.context(), &api, plan, PreviewMode::DryRun)
+        .err()
+        .ok_or("preview accepted an unavailable Agent Sandbox API")?;
+    assert_eq!(error.code(), DeployErrorCode::Unavailable);
+    assert!(error.to_string().contains("required Agent Sandbox API"));
+    Ok(())
+}
+
+#[test]
 #[trace(
     "FR-109-AC-2",
     "FR-114-AC-1",

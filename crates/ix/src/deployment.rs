@@ -365,7 +365,8 @@ pub(crate) fn run_observed(
             roots: &inputs.roots,
             authority: &authority,
         };
-        let preview = previewed(executor, &routes, &bound, plan, mode)?;
+        let api = systems.api(bound.context())?;
+        let preview = previewed(executor, api.as_ref(), &routes, &bound, plan, mode)?;
         if args.get_flag("json") {
             let mut json = ix_cli_kit::json::encode_canonical(&preview, false)
                 .map_err(HostError::OutputEncoding)?;
@@ -392,6 +393,7 @@ fn admit_k3d_selection(selected: &Selected<'_>) -> Result<(), DeployError> {
 #[implements("FR-114-AC-1", "FR-129-AC-5")]
 fn previewed(
     executor: &impl Executor,
+    api: &dyn KubernetesApi,
     routes: &impl Routes,
     bound: &DeploymentContext,
     mut plan: Plan,
@@ -402,7 +404,7 @@ fn previewed(
         plan = helm.resolve_dependencies(plan)?;
     }
     let exposed = exposure::preview(routes, bound, &mut plan)?;
-    let mut preview = helm.preview(bound.context(), plan, mode)?;
+    let mut preview = helm.preview_verified(bound.context(), api, plan, mode)?;
     for row in &mut preview {
         row.tunnel_values = exposed.contains(&row.key);
     }

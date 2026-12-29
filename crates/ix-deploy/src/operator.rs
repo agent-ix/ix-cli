@@ -182,7 +182,7 @@ impl Entry {
 }
 
 /// Order every list. Each list of the profile objects is a set.
-fn canonical(value: &Value) -> Value {
+pub(crate) fn canonical(value: &Value) -> Value {
     match value {
         Value::Array(items) => {
             let mut items = items.iter().map(canonical).collect::<Vec<_>>();

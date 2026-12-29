@@ -17,6 +17,7 @@ use ix_module::manifest::{ContributionKind as MemberKind, ModuleManifest};
 use ix_trace_rs::implements;
 
 use crate::error::{conflict, invalid, unavailable};
+use crate::grant::Grant;
 use crate::image::{chart_digest, declared_metadata, server_release};
 use crate::values::read_bounded;
 use crate::{AdmittedChart, DeployError, ImageOptions, Plan, ReleaseName, ServerPackage, Values};
@@ -199,7 +200,7 @@ impl ModuleServers {
     /// # Errors
     /// Returns a lifecycle denial, an invalid definition, chart or defaults file, or a
     /// conflict between two profiles. Refuses a filter that admits no server.
-    #[implements("FR-181-AC-2", "FR-181-AC-3", "FR-181-AC-4")]
+    #[implements("FR-181-AC-2", "FR-181-AC-3", "FR-181-AC-4", "FR-19491-AC-4")]
     pub fn plan<A: Admission<Manifest = ModuleManifest>>(
         &self,
         installer: &Installer<'_, A>,
@@ -238,6 +239,8 @@ impl ModuleServers {
             if pin.is_some_and(|p| p.defaults.as_ref() != defaults.as_ref().map(|(_, d)| d)) {
                 return Err(invalid("Profile defaults differ from machine policy.").into());
             }
+            let site = sites.get(name).cloned();
+            let openshell_defaults_locked = pin.is_some() && defaults.is_some() && site.is_none();
             let defaults = defaults.map(|(values, _)| values);
             let pinned = ActiveServer {
                 scope: server.binding.scope.clone(),
@@ -248,7 +251,7 @@ impl ModuleServers {
             }
             .pin()
             .map_err(|_| conflict("A selected server does not belong to its artifact."))?;
-            releases.push(server_release(
+            let mut release = server_release(
                 ServerPackage {
                     server: pinned,
                     chart: Some(AdmittedChart {
@@ -258,10 +261,19 @@ impl ModuleServers {
                         archive: &archive,
                     }),
                     defaults,
-                    site: sites.get(name).cloned(),
+                    site,
                 },
                 options,
-            )?);
+            )?;
+            let grant = Grant::openshell_module(&release.key, digest.as_str());
+            if grant.is_some() && !openshell_defaults_locked {
+                return Err(invalid(
+                    "The pinned OpenShell chart requires machine-approved profile defaults without site overrides.",
+                )
+                .into());
+            }
+            release.grant = grant;
+            releases.push(release);
         }
         if releases.is_empty() {
             return Err(invalid("No selected server matches the requested tag filters.").into());

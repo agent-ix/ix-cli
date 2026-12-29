@@ -670,14 +670,22 @@ fn recorded(
     revision: &Revision,
     mode: RenderMode,
 ) -> Result<RenderScope, DeployError> {
+    let grant = crate::grant::Grant::recorded(
+        release,
+        revision.record.chart(),
+        revision.record.chart_version(),
+    );
     let binding = Binding {
         release: release.clone(),
         workload: None,
         bundled: false,
-        grant: crate::grant::Grant::of(release),
+        grant,
     };
     let mut scope = RenderScope::new(binding, mode);
     scope.collect(revision.record.documents().as_bytes())?;
+    if grant == Some(crate::grant::Grant::OpenShell) {
+        scope.require_whole_profile()?;
+    }
     Ok(scope)
 }
 

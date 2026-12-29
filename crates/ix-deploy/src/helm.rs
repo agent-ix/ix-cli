@@ -15,6 +15,7 @@ use serde::Deserialize;
 use tempfile::NamedTempFile;
 
 use crate::error::unavailable;
+use crate::grant::Grant;
 use crate::kube::{Capabilities, Kube};
 use crate::revision;
 use crate::values::strings;
@@ -127,7 +128,29 @@ impl<'a, E: Executor> Helm<'a, E> {
         plan: Plan,
         mode: PreviewMode,
     ) -> Result<Vec<Preview>, DeployError> {
-        let (plan, changes) = self.prepare(context, plan, mode)?;
+        let (plan, changes) = self.prepare(context, plan, mode, None)?;
+        plan.preview((mode != PreviewMode::Plan).then_some(&changes))
+    }
+
+    /// Preview the plan using discovery from the same verified context as apply.
+    ///
+    /// # Errors
+    /// Refuses unavailable discovery when a selected chart requires it.
+    #[implements("FR-19491-AC-5")]
+    pub fn preview_verified(
+        &self,
+        context: &Context,
+        api: &dyn KubernetesApi,
+        plan: Plan,
+        mode: PreviewMode,
+    ) -> Result<Vec<Preview>, DeployError> {
+        let capabilities = plan
+            .releases()
+            .iter()
+            .any(|release| release.grant == Some(Grant::OpenShell))
+            .then(|| Kube::new(api).capabilities())
+            .transpose()?;
+        let (plan, changes) = self.prepare(context, plan, mode, capabilities.as_ref())?;
         plan.preview((mode != PreviewMode::Plan).then_some(&changes))
     }
 
@@ -161,11 +184,12 @@ impl<'a, E: Executor> Helm<'a, E> {
 
     /// Bind a classified render to each release that the observed state lets Helm render.
     #[implements("FR-112-AC-1", "FR-114-AC-1")]
-    pub(crate) fn prepare(
+    fn prepare(
         &self,
         context: &Context,
         plan: Plan,
         mode: PreviewMode,
+        capabilities: Option<&Capabilities>,
     ) -> Result<(Plan, BTreeMap<ReleaseKey, Change>), DeployError> {
         let mut scopes = BTreeMap::new();
         let mut changes = BTreeMap::new();
@@ -174,7 +198,7 @@ impl<'a, E: Executor> Helm<'a, E> {
                 if release.pending_image.is_some() {
                     scopes.insert(
                         release.key().clone(),
-                        self.render(release, RenderMode::Install)?,
+                        self.render_for(release, RenderMode::Install, capabilities)?,
                     );
                 }
                 continue;
@@ -182,9 +206,12 @@ impl<'a, E: Executor> Helm<'a, E> {
             let state =
                 optional_evidence(self.observe(context, release))?.unwrap_or(Listed::Unknown);
             let (scope, change) = match state {
-                Listed::Absent => (self.render(release, RenderMode::Install)?, Change::Install),
+                Listed::Absent => (
+                    self.render_for(release, RenderMode::Install, capabilities)?,
+                    Change::Install,
+                ),
                 Listed::Deployed(revision) => {
-                    let scope = self.render(release, RenderMode::Upgrade)?;
+                    let scope = self.render_for(release, RenderMode::Upgrade, capabilities)?;
                     let change = if mode == PreviewMode::Diff {
                         match optional_evidence(self.stored(context, release, revision))? {
                             Some(observed) if scope.same_effective_content(&observed) => {
@@ -234,6 +261,7 @@ impl<'a, E: Executor> Helm<'a, E> {
         self.render_for(release, mode, None)
     }
 
+    #[implements("FR-19491-AC-5")]
     fn render_for(
         &self,
         release: &DesiredRelease,
@@ -241,6 +269,20 @@ impl<'a, E: Executor> Helm<'a, E> {
         capabilities: Option<&Capabilities>,
     ) -> Result<RenderScope, DeployError> {
         check_dependencies(release)?;
+        if release.grant == Some(Grant::OpenShell)
+            && !capabilities.is_some_and(|caps| {
+                [
+                    "agents.x-k8s.io/v1beta1/Sandbox",
+                    "agents.x-k8s.io/v1alpha1/Sandbox",
+                ]
+                .iter()
+                .any(|kind| caps.apis.contains(*kind))
+            })
+        {
+            return Err(unavailable(
+                "The selected Kubernetes cluster does not expose the required Agent Sandbox API.",
+            ));
+        }
         let mut args = args(["template", release.key.name().as_str()]);
         args.push(release.chart.as_os_str().to_owned());
         let _values = stage_values(release, &mut args)?;

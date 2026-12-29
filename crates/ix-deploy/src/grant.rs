@@ -7,6 +7,7 @@ use ix_trace_rs::implements;
 use serde_json::{Map, Value, json};
 
 use crate::error::conflict;
+use crate::openshell;
 use crate::operator::{self, DESCRIPTIVE, Membership};
 use crate::{DeployError, ObjectKey, ReleaseKey};
 
@@ -24,6 +25,8 @@ const PYPI: (&str, &str) = ("pypi-storage-pv", "/mnt/pypi-storage");
 pub(crate) enum Grant {
     /// The scoped operator profile of FR-215.
     Operator,
+    /// The pinned namespaced OpenShell gateway roles of FR-19491.
+    OpenShell,
     /// Copies of the PostgreSQL Secret (FR-217).
     PostgresCopies,
     /// These node volumes (FR-217).
@@ -31,6 +34,26 @@ pub(crate) enum Grant {
 }
 
 impl Grant {
+    #[implements("FR-19491-AC-4")]
+    pub(crate) fn openshell_module(release: &ReleaseKey, digest: &str) -> Option<Self> {
+        (openshell::eligible(release) && digest == openshell::PACKAGE).then_some(Self::OpenShell)
+    }
+
+    #[implements("FR-19491-AC-4")]
+    pub(crate) fn recorded(
+        release: &ReleaseKey,
+        chart: Option<&str>,
+        version: Option<&str>,
+    ) -> Option<Self> {
+        if openshell::eligible(release)
+            && chart == Some(openshell::NAME)
+            && version == Some(openshell::VERSION)
+        {
+            return Some(Self::OpenShell);
+        }
+        Self::of(release)
+    }
+
     /// The capability that a release name can carry.
     ///
     /// A planned release also needs a first-party chart. A recorded one needs only its name,
@@ -57,6 +80,7 @@ impl Grant {
     pub(crate) fn membership(self, key: &ObjectKey, body: &Value) -> Membership {
         let exact = match self {
             Self::Operator => return operator::membership(key, body),
+            Self::OpenShell => return openshell::membership(key, body),
             Self::PostgresCopies => {
                 let copy = key.kind() == "Secret"
                     && key.name() == "postgres-secret"
@@ -89,6 +113,9 @@ impl Grant {
     pub(crate) fn differs(self) -> DeployError {
         conflict(match self {
             Self::Operator => "The auth chart changes an object of the scoped operator profile.",
+            Self::OpenShell => {
+                "The OpenShell chart changes an object of its namespaced access profile."
+            }
             Self::PostgresCopies | Self::Volumes(_) => {
                 "A default chart changes an object that it may share outside its namespace."
             }

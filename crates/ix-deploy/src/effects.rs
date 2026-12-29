@@ -18,7 +18,7 @@ pub(crate) const HELM_STORAGE: &str = "sh.helm.release.v1.";
 
 /// API version, kind and plural of each namespaced object that a render can hold.
 ///
-/// A `Role` or `RoleBinding` also needs the exact profile of `crate::operator`.
+/// A `Role` or `RoleBinding` also needs an exact access profile from `crate::grant`.
 pub(crate) const KINDS: [(&str, &str, &str); 16] = [
     ("v1", "ConfigMap", "configmaps"),
     ("v1", "Secret", "secrets"),
