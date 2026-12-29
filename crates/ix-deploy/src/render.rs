@@ -15,6 +15,7 @@ use crate::effects::unclassified;
 use crate::error::{conflict, invalid, unavailable};
 use crate::grant::Grant;
 use crate::kube::fields;
+use crate::openshell;
 use crate::operator::{self, Membership};
 use crate::{DeployError, ObjectKey, ReleaseKey, ReleaseName};
 
@@ -164,15 +165,18 @@ impl RenderScope {
             .collect()
     }
 
-    /// Refuse a render that holds only a part of the scoped operator profile.
-    #[implements("FR-215-AC-3")]
+    /// Refuse a render that holds only a part of its scoped access profile.
+    #[implements("FR-215-AC-3", "FR-19491-AC-4")]
     pub(crate) fn require_whole_profile(&self) -> Result<(), DeployError> {
-        if self.binding.grant == Some(Grant::Operator) && !operator::is_whole(self.objects()) {
-            return Err(conflict(
+        match self.binding.grant {
+            Some(Grant::Operator) if !operator::is_whole(self.objects()) => Err(conflict(
                 "The auth chart renders only a part of the scoped operator profile.",
-            ));
+            )),
+            Some(Grant::OpenShell) if !openshell::is_whole(self.objects()) => Err(conflict(
+                "The OpenShell chart renders only a part of its namespaced access profile.",
+            )),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Whether the selected operation renders this object.

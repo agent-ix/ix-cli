@@ -20,6 +20,7 @@ mod local_image;
 mod makefile;
 mod materialize;
 mod module;
+mod openshell;
 mod operator;
 mod patch;
 mod plan;

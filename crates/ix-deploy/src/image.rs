@@ -357,6 +357,7 @@ pub(crate) fn server_release<L: 'static>(
         package.site,
         options,
     )?;
+    release.grant = Grant::openshell_module(&release.key, chart.digest.as_str());
     if let Some(pending) = &release.pending_image {
         pending.refuse_credentials(&release.key, &release.workload_namespace)?;
     }
