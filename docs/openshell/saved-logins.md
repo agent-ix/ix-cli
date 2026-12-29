@@ -64,14 +64,30 @@ request, and their effective policy. Preserve the release name, namespace, data
 claim, and encryption-key Secret.
 
 Set `STATEFULSET` to the gateway StatefulSet in the selected namespace. Restart
-it, then repeat the profile export, provider list and sandbox policy readback.
-Run the same checks after [upgrading the release](../openshell.md#upgrade-and-roll-back).
+it and wait for the rollout.
 
 ```sh
 kubectl --kubeconfig "$KUBECONFIG" --context "$KUBE_CONTEXT" -n "$NAMESPACE" \
   rollout restart statefulset "$STATEFULSET"
 kubectl --kubeconfig "$KUBECONFIG" --context "$KUBE_CONTEXT" -n "$NAMESPACE" \
   rollout status statefulset "$STATEFULSET" --timeout=120s
+```
+
+If the gateway registration uses a `kubectl` port-forward, start the forward
+again after each restart, [upgrade, or rollback](../openshell.md#upgrade-and-roll-back).
+Use the same Service and port mapping as the original forward. Keep it running
+in a separate terminal.
+
+In the operator terminal, check the registered gateway before reading providers
+or sandbox policy.
+
+```sh
+openshell status --gateway "$GATEWAY"
+```
+
+When the status check succeeds, repeat the profile export and run these checks.
+
+```sh
 openshell provider list --gateway "$GATEWAY" --workspace "$WORKSPACE" --output json
 openshell sandbox provider status --gateway "$GATEWAY" --workspace "$WORKSPACE" \
   "$SANDBOX" "$PROVIDER" --wait

@@ -2,9 +2,6 @@
 id: FR-19491
 title: "Provision OpenShell provider profiles"
 type: FR
-relationships:
-  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-181"
-    type: requires
 ---
 
 # Provision OpenShell provider profiles
@@ -15,6 +12,10 @@ The OpenShell install runbook SHALL specify how an operator imports the five
 reviewed provider definitions into an explicitly selected gateway workspace.
 
 ## Behavior
+
+The operator can provision the gateway with an ix-managed deployment or an
+authorized direct Helm installation. Provider import uses the authenticated
+OpenShell CLI in either case.
 
 The definitions fix the credential names, executable paths, hosts, request
 paths, and allowed operations. The operator imports the definitions through
@@ -40,4 +41,4 @@ and key, subject to the operator's retention decision.
 
 ## Dependencies
 
-- [Installed profile deployment](./FR-181-plan-installed-profiles.md)
+- [OpenShell gateway setup on Kubernetes](https://docs.nvidia.com/openshell/v0.1.9/kubernetes/setup)
