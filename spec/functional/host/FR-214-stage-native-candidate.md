@@ -83,7 +83,7 @@ switch of [FR-205](./FR-205-deliver-through-npm.md).
 
 The workflow `release.yml` shall start only when a person dispatches it on `main`.
 It takes the archives of a successful run of `release-native.yml` on `main`,
-checks out their commit, assembles them with the approval and publishes them. It
+checks out their commit, assembles them with the approval and stages them. It
 only checks unless the person selects publication. It authenticates to npm with
 its own identity token. npm accepts that identity only for a package that exists,
 so the upload step alone may read the secret `NPM_TOKEN`, and only when the person

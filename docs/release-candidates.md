@@ -179,12 +179,15 @@ with two-factor authentication, on npmjs.com or with npm 11.15.0 or later, the p
 packages first and `@agent-ix/ix` last:
 
 ```sh
-npm stage list
-npm stage approve <stage-id>
+npm login --registry https://registry.npmjs.org/
+npm stage list --registry https://registry.npmjs.org/
+npm stage approve <stage-id> --registry https://registry.npmjs.org/
 ```
 
+`npm stage` ignores the registry setting of the scope, so give `--registry`.
+
 npm refuses to stage a version that is already staged. If a run stops partway, approve
-or reject (`npm stage reject <stage-id>`) what is staged, then run the workflow again.
+or reject (`npm stage reject <stage-id> --registry https://registry.npmjs.org/`) what is staged, then run the workflow again.
 It skips the packages that npmjs already serves.
 
 Each package gets the tag `next`. No installation follows that tag by itself. To use
