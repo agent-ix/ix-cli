@@ -66,12 +66,15 @@ shall refuse the approval and write nothing if one of these facts does not hold:
 - The checkout is at the revision of the archives and has no changed tracked file,
   because the launcher and the README come from the tool.
 
-`ix-dist publish` uploads the packages of an approved candidate to npmjs, each
-under the dist-tag `next`. It shall upload the platform packages before the
-launcher, which needs them. Before the first upload it shall compare each package
+`ix-dist publish` stages the packages of an approved candidate on npmjs with
+`npm stage publish`, each under the dist-tag `next`. npmjs serves a staged package
+only after a maintainer approves it with two-factor authentication. The tool shall
+stage the platform packages before the launcher, which needs them, and a
+maintainer approves them in that order. Before the first upload it shall compare each package
 with its digest in `candidate.json` and ask npmjs for the same name and version.
-A package that npmjs already has with the same integrity is skipped, so a stopped
-publication can be repeated. If npmjs has other contents or cannot be read, then
+A package that npmjs already has with the same integrity is skipped. npm refuses to
+stage a version that is already staged, so the maintainer approves or rejects the
+staged packages before a stopped publication is repeated. If npmjs has other contents or cannot be read, then
 the tool shall upload nothing. With `--check` it reports what it would upload and
 uploads nothing.
 
@@ -80,7 +83,7 @@ switch of [FR-205](./FR-205-deliver-through-npm.md).
 
 The workflow `release.yml` shall start only when a person dispatches it on `main`.
 It takes the archives of a successful run of `release-native.yml` on `main`,
-checks out their commit, assembles them with the approval and publishes them. It
+checks out their commit, assembles them with the approval and stages them. It
 only checks unless the person selects publication. It authenticates to npm with
 its own identity token. npm accepts that identity only for a package that exists,
 so the upload step alone may read the secret `NPM_TOKEN`, and only when the person
@@ -125,7 +128,7 @@ forward only.
 | FR-214-AC-11 | Compare host JSON and archive record with the installed binary. A mismatched declaration, a replaced binary or record, or a changed receipt, activation, trust decision or withdrawal between preflight and link replacement cannot authorize the switch. | Test |
 | FR-214-AC-12 | The native release workflow has manual dispatch as its only trigger and `contents: read` as its only permission. It builds, archives and installs every platform that the candidate tool admits, each once, and assembles them together. It has no secret, and no step publishes, tags or creates a release. | Test |
 | FR-214-AC-13 | Assembly with an approval records the link, and npm accepts the packages for publication. An approval that is not an `https` URL, a version that is a pre-release or not above 0.10.3, a checkout at another revision and a changed tracked file are each refused, and no package is written. | Test |
-| FR-214-AC-14 | Publication uploads the platform packages and then the launcher, each to npmjs under `next`. A repeated publication uploads only what npmjs lacks. A candidate without an approval, a changed package, other contents under the same version and an unreadable registry each end with no upload. `--check` uploads nothing. A failed upload ends the publication before the launcher. | Test |
+| FR-214-AC-14 | Publication runs `npm stage publish` for the platform packages and then the launcher, each to npmjs under `next`, and never `npm publish`. A repeated publication stages only what npmjs lacks. A candidate without an approval, a changed package, other contents under the same version and an unreadable registry each end with no upload. `--check` uploads nothing. A failed upload ends the publication before the launcher. | Test |
 | FR-214-AC-15 | The npm release workflow has manual dispatch as its only trigger, runs only on `main` and publishes only when that input is selected, which is off by default. It uses archives of a successful native release run on `main` and the commit of that run. It has read access to contents and runs and an identity token. Its upload step alone reads a secret, `NPM_TOKEN`, only when bootstrap is selected, which is off by default. It moves no dist-tag and creates no tag or release. | Test |
 | FR-214-AC-16 | From an official catalog with two starter releases and a module outside them, the catalog command copies the newer starter release and the releases that resolve with it, with every package and unchanged metadata. A bundle member without a version requirement is copied too, and a newer pre-release of the starter is not. A missing member, a requirement that no listed release satisfies, a member without a package for one platform of the starter, an advisory or blocked release, a missing or changed package and a directory with a file are refused, and no index is written. An archive with a catalog is named `ix-standard-<version>-<target>.tar.gz` and one without `ix-<version>-<target>.tar.gz`. The workflow puts one copy into the standard download of each platform. A failed copy fails neither the run nor the small downloads and the npm packages, and makes no standard download. | Test |
 | FR-214-AC-17 | The catalog command also copies every file that `quoin module ensure-defaults` of the copied Quoin installs as a specification module, and nothing else of its home, into `spec-modules`. The program sees no variable of the caller except `PATH`. A set without a `quoin` package for the running platform, a failed command and a result without a module are refused, and no index is written. The archive and the installed candidate hold the same files. | Test |

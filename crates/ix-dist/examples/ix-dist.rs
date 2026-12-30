@@ -116,8 +116,8 @@ fn main() -> ExitCode {
             let lines = packages.iter().map(|package| {
                 let state = match (check, package.published) {
                     (true, true) => "On npmjs",
-                    (true, false) => "To upload",
-                    (false, _) => "Uploaded",
+                    (true, false) => "To stage",
+                    (false, _) => "Staged",
                 };
                 format!("{state}: {}@{}", package.name, package.version)
             });

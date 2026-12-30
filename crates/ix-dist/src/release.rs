@@ -176,9 +176,10 @@ pub fn check(directory: &Path, npm: &Path) -> Result<Vec<Package>> {
         .collect()
 }
 
-/// Uploads each package that npmjs lacks under the dist-tag `next`, the launcher last.
+/// Stages each package that npmjs lacks under the dist-tag `next`, the launcher last.
 ///
-/// Returns the uploaded packages. No installation follows `next` by itself.
+/// Returns the staged packages. npmjs serves none of them until a maintainer approves
+/// it with two-factor authentication.
 ///
 /// # Errors
 /// Refuses what [`check`] refuses before the first upload, and stops at a failed upload.
@@ -190,14 +191,18 @@ pub fn publish(directory: &Path, npm: &Path) -> Result<Vec<Package>> {
             continue;
         }
         let status = Command::new(npm)
-            .args(["publish".as_ref(), package.file.as_os_str()])
+            .args([
+                "stage".as_ref(),
+                "publish".as_ref(),
+                package.file.as_os_str(),
+            ])
             .args(["--access", "public", "--tag", "next"])
             .args(["--provenance=false", REGISTRY])
             .status()
             .map_err(Error::storage(npm))?;
         if !status.success() {
             let message = format!(
-                "npm did not publish {}@{}; repeat the command to continue",
+                "npm did not stage {}@{}; approve or reject what is staged, then repeat",
                 package.name, package.version
             );
             return Err(Error::new(Code::Registry, message));
