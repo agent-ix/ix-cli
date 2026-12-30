@@ -471,31 +471,8 @@ fn npm(fixture: &Fixture, args: &[&str]) -> std::io::Result<Output> {
     npm_command(fixture, args).output()
 }
 
-#[test]
-#[trace("FR-214-AC-7", "FR-205-AC-5")]
-fn a_platform_without_an_archive_keeps_its_installed_version() -> TestResult {
-    let fixture = Fixture::new()?;
-    let (directory, record) = fixture.archived("candidate", FORMATS, 1)?;
-    let repository = fixture.path("repo");
-    // The other operating system and the other processor.
-    let mut opposite = record.clone();
-    match &*record.target {
-        "x86_64-unknown-linux-gnu" => "aarch64-apple-darwin",
-        "aarch64-unknown-linux-gnu" => "x86_64-apple-darwin",
-        "aarch64-apple-darwin" => "x86_64-unknown-linux-gnu",
-        _ => "aarch64-unknown-linux-gnu",
-    }
-    .clone_into(&mut opposite.target);
-    let other = directory.join(format!("ix-1.0.0-{}.json", opposite.target));
-    fs::write(&other, serde_json::to_vec(&opposite)?)?;
-    assert_eq!(
-        code(assemble(&repository, &directory, PREVIOUS)),
-        Some(Code::Platform)
-    );
-    assert_eq!(files(&directory)?, 3);
-    fs::remove_file(&other)?;
-    let candidate = assemble(&repository, &directory, PREVIOUS)?;
-
+/// Installs a TypeScript `ix` that prints `earlier`, as an operator has it before the switch.
+fn install_earlier(fixture: &Fixture) -> TestResult {
     let earlier = fixture.path("earlier");
     fs::create_dir_all(&earlier)?;
     fs::create_dir(fixture.path("home"))?;
@@ -507,10 +484,40 @@ fn a_platform_without_an_archive_keeps_its_installed_version() -> TestResult {
         earlier.join("ix.js"),
         "#!/usr/bin/env node\nconsole.log('earlier');\n",
     )?;
-    let packed = npm(&fixture, &["pack", "./earlier"])?;
+    let packed = npm(fixture, &["pack", "./earlier"])?;
     assert!(packed.status.success(), "{packed:?}");
-    let installed = npm(&fixture, &["install", "-g", "./agent-ix-ix-0.10.3.tgz"])?;
+    let installed = npm(fixture, &["install", "-g", "./agent-ix-ix-0.10.3.tgz"])?;
     assert!(installed.status.success(), "{installed:?}");
+    Ok(())
+}
+
+#[test]
+#[trace("FR-214-AC-7", "FR-205-AC-5")]
+fn a_platform_without_an_archive_keeps_its_installed_version() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (directory, record) = fixture.archived("candidate", FORMATS, 1)?;
+    let repository = fixture.path("repo");
+    // The other operating system and the other processor. Linux arm64 has no such platform.
+    let opposite_target = match &*record.target {
+        "x86_64-unknown-linux-gnu" => Some("aarch64-apple-darwin"),
+        "aarch64-apple-darwin" => Some("x86_64-unknown-linux-gnu"),
+        _ => None,
+    };
+    if let Some(target) = opposite_target {
+        let mut opposite = record.clone();
+        target.clone_into(&mut opposite.target);
+        let other = directory.join(format!("ix-1.0.0-{}.json", opposite.target));
+        fs::write(&other, serde_json::to_vec(&opposite)?)?;
+        assert_eq!(
+            code(assemble(&repository, &directory, PREVIOUS)),
+            Some(Code::Platform)
+        );
+        assert_eq!(files(&directory)?, 3);
+        fs::remove_file(&other)?;
+    }
+    let candidate = assemble(&repository, &directory, PREVIOUS)?;
+
+    install_earlier(&fixture)?;
 
     let processor = if record.target.starts_with("x86_64") {
         "arm64"
@@ -539,14 +546,13 @@ fn a_platform_without_an_archive_keeps_its_installed_version() -> TestResult {
 
 #[test]
 #[trace("FR-214-AC-7", "FR-205-AC-2")]
-fn four_platforms_assemble_behind_one_launcher() -> TestResult {
+fn three_platforms_assemble_behind_one_launcher() -> TestResult {
     let fixture = Fixture::new()?;
     let directory = fixture.path("candidate");
     fs::create_dir(&directory)?;
     let platforms = [
         ("aarch64-apple-darwin", "darwin", "arm64"),
         ("aarch64-unknown-linux-gnu", "linux", "arm64"),
-        ("x86_64-apple-darwin", "darwin", "x64"),
         ("x86_64-unknown-linux-gnu", "linux", "x64"),
     ];
     let mut binaries = BTreeMap::new();
@@ -564,10 +570,10 @@ fn four_platforms_assemble_behind_one_launcher() -> TestResult {
         let package = format!("agent-ix-ix-{os}-{cpu}-1.0.0.tgz");
         binaries.insert(record.binary_sha256, (record.archive.file, package));
     }
-    assert_eq!(binaries.len(), 4, "every platform has its own binary");
+    assert_eq!(binaries.len(), 3, "every platform has its own binary");
     let candidate = assemble(&fixture.path("repo"), &directory, PREVIOUS)?;
-    assert_eq!(candidate.platforms.len(), 4);
-    assert_eq!(candidate.npm.len(), 5);
+    assert_eq!(candidate.platforms.len(), 3);
+    assert_eq!(candidate.npm.len(), 4);
 
     let member = |file: &str, name: &str| -> Result<Vec<u8>, Box<dyn Error>> {
         let output = Command::new("tar")
@@ -606,6 +612,27 @@ fn four_platforms_assemble_behind_one_launcher() -> TestResult {
         launcher.get("optionalDependencies"),
         Some(&Value::Object(dependencies))
     );
+
+    // npm admits macOS on Intel from these lists, so the launcher has to refuse it.
+    install_earlier(&fixture)?;
+    let preload = fixture.path("intel-mac.js");
+    fs::write(
+        &preload,
+        "Object.defineProperty(process, 'platform', { value: 'darwin' });\
+         Object.defineProperty(process, 'arch', { value: 'x64' });",
+    )?;
+    let launcher = candidate.npm.last().ok_or("no launcher")?;
+    let launcher = directory.join(&launcher.file).display().to_string();
+    let refused = npm_command(&fixture, &["install", "-g", &launcher])
+        .env("NODE_OPTIONS", format!("--require={}", preload.display()))
+        .output()?;
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("ix has no binary for darwin-x64"),
+        "{refused:?}"
+    );
+    let kept = Command::new(fixture.path("prefix/bin/ix")).output()?;
+    assert_eq!(kept.stdout, b"earlier\n");
     Ok(())
 }
 
@@ -664,8 +691,7 @@ fn npm_installs_the_archived_binary_and_the_launcher_starts_only_a_fitting_one()
     let (os, cpu) = match &*record.target {
         "x86_64-unknown-linux-gnu" => ("linux", "x64"),
         "aarch64-unknown-linux-gnu" => ("linux", "arm64"),
-        "aarch64-apple-darwin" => ("darwin", "arm64"),
-        _ => ("darwin", "x64"),
+        _ => ("darwin", "arm64"),
     };
     let package = modules.join(format!("ix-{os}-{cpu}"));
     assert_eq!(sha256(&package.join("bin/ix"))?, record.binary_sha256);

@@ -11,7 +11,7 @@ npm install -g @agent-ix/ix
 ix doctor
 ```
 
-There are binaries for Linux and macOS, on x64 and arm64. On another platform, use the
+There are binaries for Linux on x64 and arm64 and for macOS on Apple silicon. On another platform, use the
 last TypeScript version, `@agent-ix/ix@0.10.3`.
 
 ## OpenShell

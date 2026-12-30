@@ -29,8 +29,6 @@ const HOST_TARGET: &str = "x86_64-unknown-linux-gnu";
 const HOST_TARGET: &str = "aarch64-unknown-linux-gnu";
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const HOST_TARGET: &str = "aarch64-apple-darwin";
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-const HOST_TARGET: &str = "x86_64-apple-darwin";
 
 const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
 const LATER_REVISION: &str = "1123456789abcdef0123456789abcdef01234567";

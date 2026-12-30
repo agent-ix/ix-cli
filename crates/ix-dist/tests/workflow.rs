@@ -119,11 +119,6 @@ fn a_failed_copy_of_the_starter_set_stops_only_the_standard_downloads() -> Resul
     };
     let (catalog, archive, assemble) = (job("catalog")?, job("archive")?, job("assemble")?);
     let native = commands(archive)?;
-    let platforms = archive
-        .pointer("/strategy/matrix/include")
-        .and_then(Value::as_array)
-        .ok_or("no platforms")?;
-
     // One copy of the starter set goes into the standard download of each platform.
     assert_eq!(archive.get("needs"), Some(&json!("catalog")));
     let starter = commands(catalog)?;
@@ -163,22 +158,11 @@ fn a_failed_copy_of_the_starter_set_stops_only_the_standard_downloads() -> Resul
     ] {
         assert!(native.contains(&format!("{optimized} {step}")), "{native}");
     }
-    let without: Vec<_> = platforms
-        .iter()
-        .filter(|platform| platform.get("starter") != Some(&json!(true)))
-        .filter_map(|platform| platform.get("target").and_then(Value::as_str))
-        .collect();
-    assert_eq!(without, ["x86_64-apple-darwin"]);
     let steps = archive.get("steps").and_then(Value::as_array);
     let conditional = steps
         .into_iter()
         .flatten()
-        .filter(|step| {
-            step.get("if")
-                == Some(&json!(
-                    "matrix.starter && needs.catalog.outputs.made == 'true'"
-                ))
-        })
+        .filter(|step| step.get("if") == Some(&json!("needs.catalog.outputs.made == 'true'")))
         .count();
     assert_eq!(conditional, 3);
     Ok(())

@@ -48,7 +48,7 @@ The return to 0.10.3 stays documented for platforms without a binary. It is test
 | # | Decision | Recommendation |
 | --- | --- | --- |
 | 1 | npm packaging. A small launcher script is needed somewhere. | Per-platform optional packages with a few lines of plain JavaScript as `bin`; no postinstall download |
-| 2 | Supported platforms at switch | Linux x86_64 and arm64, macOS arm64 and x86_64. Windows users stay on the last TypeScript version. |
+| 2 | Supported platforms at switch | Linux x86_64 and arm64, macOS arm64. Windows users stay on the last TypeScript version. |
 | 3 | Length of the daily period | Two weeks without a blocking defect |
 | 4 | Licence and source availability for the public binary ([FR-057-AC-4](../spec/functional/host/FR-057-distribution-update-and-parity.md)) | Approve before wave 3 |
 | 5 | Which service's end-to-end tests gate the switch | The one most used with `ix local` |

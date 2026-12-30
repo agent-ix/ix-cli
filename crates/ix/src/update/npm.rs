@@ -63,7 +63,6 @@ fn platform_package() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Some("@agent-ix/ix-linux-x64"),
         ("linux", "aarch64") => Some("@agent-ix/ix-linux-arm64"),
-        ("macos", "x86_64") => Some("@agent-ix/ix-darwin-x64"),
         ("macos", "aarch64") => Some("@agent-ix/ix-darwin-arm64"),
         _ => None,
     }

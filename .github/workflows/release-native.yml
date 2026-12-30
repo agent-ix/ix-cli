@@ -70,19 +70,13 @@ jobs:
       fail-fast: true
       matrix:
         # A Linux binary needs the glibc of its runner or newer, so use the oldest runner.
-        # Quire and Quoin have no package for Intel Macs, so that platform has no starter set.
         include:
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-22.04
-            starter: true
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-22.04-arm
-            starter: true
           - target: aarch64-apple-darwin
             runner: macos-15
-            starter: true
-          - target: x86_64-apple-darwin
-            runner: macos-15-intel
     steps:
       - uses: actions/checkout@v4
         with:
@@ -119,14 +113,14 @@ jobs:
           retention-days: 14
 
       - uses: actions/download-artifact@v4
-        if: matrix.starter && needs.catalog.outputs.made == 'true'
+        if: needs.catalog.outputs.made == 'true'
         with:
           name: catalog
           path: dist/catalog
 
       # The catalog has hundreds of megabytes, so the tool runs optimized here.
       - name: Archive the same binary with the starter set
-        if: matrix.starter && needs.catalog.outputs.made == 'true'
+        if: needs.catalog.outputs.made == 'true'
         shell: bash
         run: |
           mkdir -p dist/standard
@@ -137,7 +131,7 @@ jobs:
           dist/standard-root/bin/ix search starter --offline
 
       - uses: actions/upload-artifact@v4
-        if: matrix.starter && needs.catalog.outputs.made == 'true'
+        if: needs.catalog.outputs.made == 'true'
         with:
           name: standard-${{ matrix.target }}
           path: dist/standard/

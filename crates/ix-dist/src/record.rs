@@ -32,7 +32,7 @@ pub(crate) struct Platform {
     pub(crate) npm_cpu: &'static str,
 }
 
-const PLATFORMS: [Platform; 4] = [
+const PLATFORMS: [Platform; 3] = [
     Platform {
         os: "linux",
         arch: "x86_64",
@@ -54,18 +54,11 @@ const PLATFORMS: [Platform; 4] = [
         npm_os: "darwin",
         npm_cpu: "arm64",
     },
-    Platform {
-        os: "macos",
-        arch: "x86_64",
-        target: "x86_64-apple-darwin",
-        npm_os: "darwin",
-        npm_cpu: "x64",
-    },
 ];
 
 /// The Rust targets that a candidate can hold, in the order of the documentation.
 #[must_use]
-pub fn targets() -> [&'static str; 4] {
+pub fn targets() -> [&'static str; 3] {
     PLATFORMS.map(|platform| platform.target)
 }
 
