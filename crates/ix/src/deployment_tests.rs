@@ -1632,7 +1632,8 @@ fn a_preview_compares_with_the_recorded_exposure_and_records_nothing() -> Test {
         let rows = fixture.connect(|executor, cluster| {
             let bound = cluster.deployment_context()?;
             let plan = inputs.source_plan(&selected, bound.identity().to_string())?;
-            previewed(executor, &fixture.api, &fixture.tunnel, &bound, plan, mode)
+            let open_api = || Ok(Box::new(fixture.api.clone()) as _);
+            previewed(executor, open_api, &fixture.tunnel, &bound, plan, mode)
         });
         Ok::<_, Box<dyn Error>>(rows)
     };

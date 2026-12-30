@@ -44,6 +44,36 @@ fn config(name: &str, value: &str) -> String {
 }
 
 #[test]
+#[trace("FR-114-AC-5")]
+fn a_preview_without_served_api_needs_never_opens_the_api() -> Test {
+    let root = TempDir::new()?;
+    project(root.path(), "demo")?;
+    let provider = Provider::rendering(config("settings", "wanted"));
+    let lock_root = root.path().join("locks");
+    let cluster = Cluster::connect(
+        &provider,
+        Target::try_new(Some("example".as_ref()))?,
+        Environment {
+            docker_context: None,
+            docker_host: Some("unix:///synthetic/docker.sock".as_ref()),
+            kubeconfig: None,
+            lock_root: &lock_root,
+        },
+    )?;
+    let bound = cluster.deployment_context()?;
+    for mode in [PreviewMode::Plan, PreviewMode::Diff, PreviewMode::DryRun] {
+        let rows = Helm::new(&provider).preview_verified(
+            bound.context(),
+            || Err(Box::<dyn std::error::Error>::from("the API was opened")),
+            source(root.path(), &["demo"], None)?,
+            mode,
+        )?;
+        assert_eq!(rows.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
 #[trace("FR-19491-AC-5")]
 fn openshell_preview_refuses_missing_agent_sandbox_discovery() -> Test {
     let root = TempDir::new()?;
@@ -72,7 +102,12 @@ fn openshell_preview_refuses_missing_agent_sandbox_discovery() -> Test {
     let bound = cluster.deployment_context()?;
     let api = crate::synthetic::Api::new();
     let error = Helm::new(&provider)
-        .preview_verified(bound.context(), &api, plan, PreviewMode::DryRun)
+        .preview_verified(
+            bound.context(),
+            || Ok::<_, DeployError>(Box::new(api)),
+            plan,
+            PreviewMode::DryRun,
+        )
         .err()
         .ok_or("preview accepted an unavailable Agent Sandbox API")?;
     assert_eq!(error.code(), DeployErrorCode::Unavailable);
