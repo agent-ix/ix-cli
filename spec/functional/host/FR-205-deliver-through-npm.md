@@ -49,12 +49,17 @@ commands, the limit of the plain `ix update`, and the scope setting.
 
 ### Unsupported platforms
 
-The owner decides which platforms are supported at the switch. The package
+The owner decides which platforms are supported at the switch. They are Linux on
+x86_64 and arm64 and macOS on Apple silicon. macOS on Intel is not supported. The package
 declares their operating systems and processors. On any other platform npm
 refuses the installation with `EBADPLATFORM` before it changes anything, so an
 existing TypeScript `ix` keeps working. That message is npm's own. The release
 notes and the package README name the last TypeScript version for those
 platforms.
+
+npm checks `os` and `cpu` separately, so it admits macOS on Intel. There the
+package's preinstall script fails and npm keeps the installed `ix`. This also
+applies to an x86_64 Node.js on Apple silicon.
 
 If the package is installed without a binary that fits, for example with
 `--force`, with `--omit=optional` or on an unsupported C library, then the
