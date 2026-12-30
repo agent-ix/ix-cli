@@ -134,24 +134,30 @@ impl<'a, E: Executor> Helm<'a, E> {
 
     /// Preview the plan using discovery from the same verified context as apply.
     ///
+    /// `open_api` runs only when a selected release needs that discovery.
+    ///
     /// # Errors
     /// Refuses unavailable discovery when a selected chart requires it.
-    #[implements("FR-19491-AC-5")]
-    pub fn preview_verified(
+    #[implements("FR-19491-AC-5", "FR-114-AC-5")]
+    pub fn preview_verified<F: From<DeployError>>(
         &self,
         context: &Context,
-        api: &dyn KubernetesApi,
+        open_api: impl FnOnce() -> Result<Box<dyn KubernetesApi>, F>,
         plan: Plan,
         mode: PreviewMode,
-    ) -> Result<Vec<Preview>, DeployError> {
-        let capabilities = plan
+    ) -> Result<Vec<Preview>, F> {
+        let api = plan
             .releases()
             .iter()
             .any(|release| release.grant == Some(Grant::OpenShell))
-            .then(|| Kube::new(api).capabilities())
+            .then(open_api)
+            .transpose()?;
+        let capabilities = api
+            .as_deref()
+            .map(|api| Kube::new(api).capabilities())
             .transpose()?;
         let (plan, changes) = self.prepare(context, plan, mode, capabilities.as_ref())?;
-        plan.preview((mode != PreviewMode::Plan).then_some(&changes))
+        Ok(plan.preview((mode != PreviewMode::Plan).then_some(&changes))?)
     }
 
     /// Bind the render that an apply must produce in the live cluster to each release.

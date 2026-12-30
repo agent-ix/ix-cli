@@ -25,7 +25,7 @@ const PYPI: (&str, &str) = ("pypi-storage-pv", "/mnt/pypi-storage");
 pub(crate) enum Grant {
     /// The scoped operator profile of FR-215.
     Operator,
-    /// The pinned namespaced OpenShell gateway roles of FR-19491.
+    /// The pinned namespaced `OpenShell` gateway roles of FR-19491.
     OpenShell,
     /// Copies of the PostgreSQL Secret (FR-217).
     PostgresCopies,

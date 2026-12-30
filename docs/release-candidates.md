@@ -77,7 +77,7 @@ tag of the release that the candidate replaces. The tag must be in your checkout
 
 ```sh
 cargo run --locked -p ix-dist --example ix-dist -- \
-  assemble --dir dist/candidate --previous rust-v0.1.1
+  assemble --dir dist/candidate --previous v0.12.1
 ```
 
 This adds one npm package per platform, the `@agent-ix/ix` launcher package and
@@ -191,16 +191,12 @@ npm accepts the identity of a workflow only for a package that exists and names 
 workflow as its Trusted Publisher. For a new platform package, an owner of the npm
 organization therefore does this once:
 
-1. Run the workflow without `publish` and download its artifact `npm-packages`.
-2. In a checkout of the candidate's commit, sign in and upload:
-
-   ```sh
-   npm login --registry=https://registry.npmjs.org/
-   cargo run --locked -p ix-dist --example ix-dist -- publish --dir <artifact directory>
-   ```
-
+1. Make sure the organization secret `NPM_TOKEN` can publish in `@agent-ix`.
+2. Run the workflow with `publish` and `bootstrap`.
 3. In the settings of each of the four packages on npmjs, name the repository
    `agent-ix/ix-cli` and the workflow `release.yml` as the Trusted Publisher.
+
+Later publications leave `bootstrap` off and use the workflow's identity.
 
 ### Switch every user
 

@@ -34,6 +34,9 @@ reports an upgrade. Missing verified
 chart bytes or unavailable render evidence results in a typed prerequisite
 diagnostic. An offline preview makes zero remote calls outside the verified
 local environment.
+A preview opens the Kubernetes API of the verified context only when a selected
+release needs the served API versions of the cluster to render. Other previews
+have no prerequisite on the API principal or trust that only apply uses.
 
 Support Helm 3 and Helm 4. Pass only commands and flags that both accept. Observe
 a release in every state, because Helm 3 hides pending releases by default.
@@ -54,6 +57,7 @@ manifest content, live Secret contents and diagnostic streams out of previews.
 | FR-114-AC-2 | Across all three previews the effect recorder sees zero namespace, Secret, build, load, registry login, Helm mutation, hook cleanup and restart calls. Offline fixtures also see zero remote calls, both for a complete local plan and for missing local chart bytes. | Test |
 | FR-114-AC-3 | A chart and an observed release each contain a sentinel in Secret data and an arbitrary value. A Helm render failure echoes those values on stderr. Neither sentinel appears in any preview output, including the failure path. | Test |
 | FR-114-AC-4 | Every Helm command that IX builds uses only flags that Helm 3 and Helm 4 both accept. A pending release is reported as indeterminate under either version, never as absent. | Test |
+| FR-114-AC-5 | A preview of releases that need no served API versions succeeds without opening the Kubernetes API, including when the verified context cannot open one. | Test |
 
 ## Dependencies
 
