@@ -172,8 +172,20 @@ Before it:
 
 Then run the workflow [Release to npm](../.github/workflows/release.yml) on `main` with
 the run ID and the link. It makes the packages again with the approval and compares them
-with npmjs. It uploads them only if you select `publish`. If an upload fails, run it
-again: it skips the packages that npmjs already has.
+with npmjs. It stages them only if you select `publish`.
+
+A staged package is not yet published. A maintainer of the package approves each one
+with two-factor authentication, on npmjs.com or with npm 11.15.0 or later, the platform
+packages first and `@agent-ix/ix` last:
+
+```sh
+npm stage list
+npm stage approve <stage-id>
+```
+
+npm refuses to stage a version that is already staged. If a run stops partway, approve
+or reject (`npm stage reject <stage-id>`) what is staged, then run the workflow again.
+It skips the packages that npmjs already serves.
 
 Each package gets the tag `next`. No installation follows that tag by itself. To use
 the version, name the tag:
@@ -191,8 +203,9 @@ npm accepts the identity of a workflow only for a package that exists and names 
 workflow as its Trusted Publisher. For a new platform package, an owner of the npm
 organization therefore does this once:
 
-1. Make sure the organization secret `NPM_TOKEN` can publish in `@agent-ix`.
-2. Run the workflow with `publish` and `bootstrap`.
+1. Store a stage-only npm token that can publish in `@agent-ix` as the organization
+   secret `NPM_TOKEN`.
+2. Run the workflow with `publish` and `bootstrap`, then approve the four packages.
 3. In the settings of each of the four packages on npmjs, name the repository
    `agent-ix/ix-cli` and the workflow `release.yml` as the Trusted Publisher.
 

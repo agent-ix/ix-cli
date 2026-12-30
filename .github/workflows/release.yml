@@ -1,7 +1,8 @@
 name: Release to npm
 
-# Publishes the archives of one successful "Native release candidate" run on npmjs
-# under the dist-tag `next` (FR-214). It does not move `latest`, so it switches nobody.
+# Stages the archives of one successful "Native release candidate" run on npmjs under
+# the dist-tag `next` (FR-214). A maintainer then approves each package with two-factor
+# authentication. It does not move `latest`, so it switches nobody.
 # npm's Trusted Publisher entries name this file, so keep its name.
 
 on:
@@ -79,8 +80,8 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install an npm with Trusted Publishing
-        run: npm install -g npm@11.6.2
+      - name: Install an npm with Trusted and staged publishing
+        run: npm install -g npm@11.15.0
 
       - uses: actions/download-artifact@v4
         with:
@@ -108,7 +109,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload the packages under next
+      - name: Stage the packages under next
         if: inputs.publish
         # For the first publication only: a package must exist before npm accepts a
         # Trusted Publisher for it. Without bootstrap, npm uses the workflow's identity.

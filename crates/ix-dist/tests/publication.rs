@@ -57,14 +57,15 @@ impl Fixture {
             "platforms": [],
             "npm": packages,
         }))?;
-        // `registry/<name>` holds the integrity of a published package.
+        // `registry/<name>` holds the integrity of a package that was staged and approved.
         fixture.npm(&format!(
             r#"case "$1" in
 view) name=${{2#@agent-ix/}}; name=${{name%@1.0.0}}
   if [ -f '{registry}'/"$name" ]; then echo "\"$(cat '{registry}'/"$name")\""
   else echo '{{"error":{{"code":"E404"}}}}'; exit 1; fi ;;
-publish) name=$(basename "$2" .tgz); [ ! -f '{registry}'/"refuse-$name" ] || exit 1
-  printf 'sha512-%s' "$(openssl dgst -sha512 -binary "$2" | openssl base64 -A)" > '{registry}'/"$name" ;;
+stage) [ "$2" = publish ] || exit 1
+  name=$(basename "$3" .tgz); [ ! -f '{registry}'/"refuse-$name" ] || exit 1
+  printf 'sha512-%s' "$(openssl dgst -sha512 -binary "$3" | openssl base64 -A)" > '{registry}'/"$name" ;;
 esac"#,
             registry = fixture.path("registry").display(),
         ))?;
@@ -112,7 +113,7 @@ esac"#,
     fn upload(&self, name: &str) -> TestResult<String> {
         let directory = self.path("candidate").canonicalize()?;
         Ok(format!(
-            "publish {}/{name}.tgz --access public --tag next --provenance=false {REGISTRY}",
+            "stage publish {}/{name}.tgz --access public --tag next --provenance=false {REGISTRY}",
             directory.display()
         ))
     }
