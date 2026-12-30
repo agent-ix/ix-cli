@@ -6,7 +6,7 @@ npm `ix` is the TypeScript version of `@agent-ix/ix`, up to 0.10.3.
 
 ## Install the Rust `ix`
 
-On Linux and macOS, x64 or arm64, run one of these commands. Both replace version
+On Linux, x64 or arm64, and on macOS on Apple silicon, run one of these commands. Both replace version
 0.10.3 in the same place:
 
 ```sh
@@ -24,6 +24,9 @@ npm install -g --@agent-ix:registry=https://registry.npmjs.org/ @agent-ix/ix@lat
 A plain `ix update` in version 0.10.3 looks in another registry. It fails and keeps
 version 0.10.3. On another platform, such as Windows, stay on version 0.10.3. The
 installation of a later version fails there and leaves it in place.
+
+macOS on Intel is not supported. npm installs a later version there, but `ix` does not
+start. Return to version 0.10.3 with `npm install -g @agent-ix/ix@0.10.3`.
 
 ## Take over the age store
 

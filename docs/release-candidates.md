@@ -66,8 +66,8 @@ the two. These sets work:
 - Linux arm64 and macOS arm64
 - all three platforms
 
-macOS on Intel is not supported. The launcher's preinstall script refuses it,
-so a set needs no archive for it.
+macOS on Intel is not supported, so a set needs no archive for it. npm installs the
+launcher there, and the launcher exits 2 and names the command that installs 0.10.3.
 
 Linux x64 with macOS arm64 is refused. npm would also install that set on Linux
 arm64 and replace a working `ix` with one that can't start.

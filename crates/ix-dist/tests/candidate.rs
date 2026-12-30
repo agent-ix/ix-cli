@@ -545,7 +545,7 @@ fn a_platform_without_an_archive_keeps_its_installed_version() -> TestResult {
 }
 
 #[test]
-#[trace("FR-214-AC-7", "FR-205-AC-2")]
+#[trace("FR-214-AC-7", "FR-205-AC-2", "FR-205-AC-5")]
 fn three_platforms_assemble_behind_one_launcher() -> TestResult {
     let fixture = Fixture::new()?;
     let directory = fixture.path("candidate");
@@ -621,18 +621,25 @@ fn three_platforms_assemble_behind_one_launcher() -> TestResult {
         "Object.defineProperty(process, 'platform', { value: 'darwin' });\
          Object.defineProperty(process, 'arch', { value: 'x64' });",
     )?;
+    let intel = format!("--require={}", preload.display());
     let launcher = candidate.npm.last().ok_or("no launcher")?;
     let launcher = directory.join(&launcher.file).display().to_string();
-    let refused = npm_command(&fixture, &["install", "-g", &launcher])
-        .env("NODE_OPTIONS", format!("--require={}", preload.display()))
+    let installed = npm_command(&fixture, &["install", "-g", &launcher])
+        .env("NODE_OPTIONS", &intel)
         .output()?;
-    assert!(!refused.status.success());
-    assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("ix has no binary for darwin-x64"),
-        "{refused:?}"
-    );
-    let kept = Command::new(fixture.path("prefix/bin/ix")).output()?;
-    assert_eq!(kept.stdout, b"earlier\n");
+    assert!(installed.status.success(), "{installed:?}");
+    let refused = Command::new(fixture.path("prefix/bin/ix"))
+        .env("NODE_OPTIONS", &intel)
+        .output()?;
+    let text = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(2), "{text}");
+    assert_eq!(refused.stdout, b"");
+    for expected in [
+        "ix cannot start on darwin-x64",
+        "npm install -g @agent-ix/ix@0.10.3",
+    ] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
     Ok(())
 }
 

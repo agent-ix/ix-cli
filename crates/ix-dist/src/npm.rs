@@ -16,7 +16,6 @@ use crate::{Artifact, Candidate, Code, Error, Previous, Record, Result, digest, 
 
 const LAUNCHER: &[u8] = include_bytes!("../npm/ix.js");
 const README: &[u8] = include_bytes!("../npm/README.md");
-const PREINSTALL: &[u8] = include_bytes!("../npm/preinstall.js");
 const PACKAGE: &str = "@agent-ix/ix";
 pub(crate) const CANDIDATE: &str = "candidate.json";
 
@@ -120,10 +119,6 @@ fn assemble_as(
     }
     let mut launcher = manifest(first, PACKAGE, private);
     launcher.insert("bin".into(), json!({"ix": "bin/ix.js"}));
-    launcher.insert(
-        "scripts".into(),
-        json!({"preinstall": "node bin/preinstall.js"}),
-    );
     launcher.insert("engines".into(), json!({"node": ">=18"}));
     launcher.insert("os".into(), json!(systems));
     launcher.insert("cpu".into(), json!(processors));
@@ -134,7 +129,6 @@ fn assemble_as(
         launcher,
         &[
             ("package/bin/ix.js", LAUNCHER, 0o755),
-            ("package/bin/preinstall.js", PREINSTALL, 0o644),
             ("package/README.md", README, 0o644),
         ],
         &license,
@@ -161,7 +155,7 @@ fn assemble_as(
 /// Refuses a set for which npm would admit the launcher on a platform without a binary.
 ///
 /// npm checks `os` and `cpu` separately, so it admits every combination of the two. macOS
-/// on Intel is admitted without a binary: the launcher's preinstall script refuses it.
+/// on Intel is admitted without a binary: the launcher refuses to start there.
 #[implements("FR-214-AC-7")]
 fn admit_platforms(records: &[Record]) -> Result<()> {
     let pairs: BTreeSet<_> = records
