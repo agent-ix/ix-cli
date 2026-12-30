@@ -92,7 +92,7 @@ fn the_release_workflow_builds_every_platform_and_publishes_nothing() -> Result<
         Some(&json!(0))
     );
     let packages = commands(assemble)?;
-    let step = format!("{tool} assemble --dir dist/candidate --previous rust-v0.1.1");
+    let step = format!("{tool} assemble --dir dist/candidate --previous v0.12.1");
     assert!(packages.contains(&step), "{packages}");
 
     let starter = commands(jobs.get("catalog").ok_or("no catalog job")?)?;
@@ -199,9 +199,10 @@ fn the_npm_release_publishes_only_a_selected_candidate_of_main() -> Result<(), B
         job.get("permissions"),
         Some(&json!({"contents": "read", "actions": "read", "id-token": "write"}))
     );
-    for credential in ["secrets.", "NODE_AUTH_TOKEN", "registry-url:"] {
+    for credential in ["NODE_AUTH_TOKEN", "registry-url:"] {
         assert!(!PUBLICATION.contains(credential), "{credential}");
     }
+    assert_eq!(PUBLICATION.matches("secrets.").count(), 1);
 
     let native: Value = yaml_serde::from_str(WORKFLOW)?;
     let name = native
@@ -233,7 +234,7 @@ fn the_npm_release_publishes_only_a_selected_candidate_of_main() -> Result<(), B
     let tool = "cargo run --locked -p ix-dist --example ix-dist --";
     let order = [
         format!("grep -Fx '{name} / main / success'"),
-        format!("{tool} assemble --dir dist/candidate --previous rust-v0.1.1 --approval"),
+        format!("{tool} assemble --dir dist/candidate --previous v0.12.1 --approval"),
         format!("{tool} publish --dir dist/candidate --check"),
     ];
     let places: Vec<_> = order.iter().map(|step| scripts.find(step)).collect();
@@ -246,8 +247,15 @@ fn the_npm_release_publishes_only_a_selected_candidate_of_main() -> Result<(), B
     let upload = steps.last().ok_or("no steps")?;
     assert_eq!(upload.get("if"), Some(&json!("inputs.publish")));
     assert_eq!(
-        upload.get("run"),
-        Some(&json!(format!("{tool} publish --dir dist/candidate")))
+        upload.get("env"),
+        Some(&json!({"NPM_TOKEN": "${{ inputs.bootstrap && secrets.NPM_TOKEN || '' }}"}))
+    );
+    let run = upload.get("run").and_then(Value::as_str).ok_or("no run")?;
+    assert!(run.contains(r#"if [ -n "$NPM_TOKEN" ]; then"#), "{run}");
+    assert!(
+        run.trim_end()
+            .ends_with(&format!("{tool} publish --dir dist/candidate")),
+        "{run}"
     );
     assert_eq!(scripts.matches(" publish --dir").count(), 2);
     for effect in [

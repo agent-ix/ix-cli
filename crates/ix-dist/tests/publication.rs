@@ -53,7 +53,7 @@ impl Fixture {
         }
         fixture.manifest(&json!({
             "source_availability": {"approved": "https://tracker.example.test/decision"},
-            "previous": {"tag": "rust-v0.1.1", "revision": "aa"},
+            "previous": {"tag": "v0.12.1", "revision": "aa"},
             "platforms": [],
             "npm": packages,
         }))?;
