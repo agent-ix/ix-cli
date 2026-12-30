@@ -25,8 +25,9 @@ npm install -g --@agent-ix:registry=https://registry.npmjs.org/ @agent-ix/ix@lat
 A plain `ix update` in version 0.10.3 does not switch. It fails and keeps version
 0.10.3.
 
-There are binaries for Linux and macOS, on x64 and arm64. On another platform, use
-version 0.10.3:
+There are binaries for Linux on x64 and arm64 and for macOS on Apple silicon. macOS on
+Intel is not supported: npm installs the package there, but `ix` does not start. On
+another platform, use version 0.10.3:
 
 ```sh
 npm install -g @agent-ix/ix@0.10.3

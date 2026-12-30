@@ -30,8 +30,7 @@ cargo run --release --locked -p ix-dist --example ix-dist -- \
 
 `ix` reads the set from `ix-catalog` beside itself, so
 `ix install agent-ix/starter --offline` works. The set has the packages of all its
-platforms. Quire and Quoin have none for Intel Macs, so make no standard download
-there. The copy also runs the Quoin of the set once, which puts the default
+platforms. The copy also runs the Quoin of the set once, which puts the default
 specification modules into `ix-catalog/spec-modules`, so `ix quire validate` works
 without a network too. For this it needs a network and a platform that has a Quoin
 package. Use one directory per kind of download, because a directory can have only one
@@ -50,20 +49,8 @@ want to support.
 | Linux, Intel or AMD | `x86_64-unknown-linux-gnu` | Linux x86_64 |
 | Linux, Arm | `aarch64-unknown-linux-gnu` | Linux arm64 |
 | macOS, Apple silicon | `aarch64-apple-darwin` | macOS arm64 |
-| macOS, Intel | `x86_64-apple-darwin` | macOS x86_64 |
 
-One Apple silicon Mac with Rosetta and Docker can build all four. The tool names
-the platform that it was built for, so build it for the same target as `ix`:
-
-```sh
-rustup target add x86_64-apple-darwin
-cargo build --locked --release --target x86_64-apple-darwin \
-  -p ix -p ix-dist --bins --example ix-dist
-target/x86_64-apple-darwin/release/examples/ix-dist archive \
-  --binary target/x86_64-apple-darwin/release/ix --dir dist/candidate
-```
-
-For Linux, run the two commands from [Build the archives](#build-the-archives) in
+One Apple silicon Mac with Docker can build all three. For Linux, run the two commands from [Build the archives](#build-the-archives) in
 an `ubuntu:22.04` container with `--platform linux/arm64` or `--platform
 linux/amd64`. The plain image has neither Rust, Git, Node.js nor a C compiler, so
 install them in the container first. Those binaries need glibc 2.34 or newer.
@@ -75,9 +62,12 @@ the processor separately, so the set must have an archive for each combination o
 the two. These sets work:
 
 - one platform
-- both Linux platforms, or both macOS platforms
-- Linux and macOS for the same processor
-- all four platforms
+- both Linux platforms
+- Linux arm64 and macOS arm64
+- all three platforms
+
+macOS on Intel is not supported, so a set needs no archive for it. npm installs the
+launcher there, and the launcher exits 2 and names the command that installs 0.10.3.
 
 Linux x64 with macOS arm64 is refused. npm would also install that set on Linux
 arm64 and replace a working `ix` with one that can't start.
@@ -94,7 +84,7 @@ This adds one npm package per platform, the `@agent-ix/ix` launcher package and
 `candidate.json`. The npm packages contain the archived binaries. Archives from
 different commits are refused.
 
-## Build all four platforms on GitHub
+## Build all platforms on GitHub
 
 The workflow [Native release candidate](../.github/workflows/release-native.yml)
 does both steps for one commit. It starts only when you run it by hand. Each
@@ -209,7 +199,7 @@ organization therefore does this once:
    cargo run --locked -p ix-dist --example ix-dist -- publish --dir <artifact directory>
    ```
 
-3. In the settings of each of the five packages on npmjs, name the repository
+3. In the settings of each of the four packages on npmjs, name the repository
    `agent-ix/ix-cli` and the workflow `release.yml` as the Trusted Publisher.
 
 ### Switch every user

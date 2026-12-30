@@ -49,12 +49,19 @@ commands, the limit of the plain `ix update`, and the scope setting.
 
 ### Unsupported platforms
 
-The owner decides which platforms are supported at the switch. The package
+The owner decides which platforms are supported at the switch. They are Linux on
+x86_64 and arm64 and macOS on Apple silicon. macOS on Intel is not supported. The package
 declares their operating systems and processors. On any other platform npm
 refuses the installation with `EBADPLATFORM` before it changes anything, so an
 existing TypeScript `ix` keeps working. That message is npm's own. The release
 notes and the package README name the last TypeScript version for those
 platforms.
+
+macOS on Intel is the exception. npm checks `os` and `cpu` separately, so it
+installs the launcher there, also over the TypeScript `ix`. The launcher starts
+nothing, exits with the kit Refused status and names the command that installs
+the last TypeScript version. This also applies to an x86_64 Node.js on Apple
+silicon.
 
 If the package is installed without a binary that fits, for example with
 `--force`, with `--omit=optional` or on an unsupported C library, then the
@@ -121,7 +128,7 @@ installation is checked only when the operator asks.
 | FR-205-AC-2 | For each supported platform, the binary in the npm package and the one extracted from the native archive have the same recorded digest. | Test |
 | FR-205-AC-3 | `ix update` on a confirmed npm installation updates through npm to the exact newer version in the same prefix. An older version behind the tag and `--check` install nothing. A project-local copy and one with mismatched package versions are unconfirmed and start no package manager. | Test |
 | FR-205-AC-4 | Installing the last TypeScript version restores it, with settings, secrets and clusters usable and the age store writable by it. | Test |
-| FR-205-AC-5 | On an unsupported platform, installing over the last TypeScript version fails and that version still runs. | Test |
+| FR-205-AC-5 | On an unsupported platform other than macOS on Intel, installing over the last TypeScript version fails and that version still runs. On macOS on Intel, npm installs the launcher, which exits with the Refused status and names the command that installs 0.10.3. | Test |
 | FR-205-AC-6 | With no fitting binary, the launcher starts no process, exits with the Refused status, and names the platform and the install command for the last TypeScript version. | Test |
 | FR-205-AC-7 | The release notes and the package README give both switch commands and the registry setting of the scope, say that a plain `ix update` from the TypeScript version does not switch, and name the last TypeScript version for unsupported platforms. | Inspection |
 | FR-205-AC-8 | An npm that fails, an unreadable registry and a package whose binary or launcher cannot run or that reports another version each leave the former version complete and running. No copy, no journal and no directory that npm moved aside remain, and a later update succeeds. Entries of the operator with similar names stay, in the scope directory and in `<prefix>/bin`. | Test |

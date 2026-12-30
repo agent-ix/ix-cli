@@ -154,7 +154,8 @@ fn assemble_as(
 
 /// Refuses a set for which npm would admit the launcher on a platform without a binary.
 ///
-/// npm checks `os` and `cpu` separately, so it admits every combination of the two.
+/// npm checks `os` and `cpu` separately, so it admits every combination of the two. macOS
+/// on Intel is admitted without a binary: the launcher refuses to start there.
 #[implements("FR-214-AC-7")]
 fn admit_platforms(records: &[Record]) -> Result<()> {
     let pairs: BTreeSet<_> = records
@@ -163,7 +164,7 @@ fn admit_platforms(records: &[Record]) -> Result<()> {
         .collect::<Result<_>>()?;
     for (os, _) in &pairs {
         for (_, cpu) in &pairs {
-            if !pairs.contains(&(*os, *cpu)) {
+            if !pairs.contains(&(*os, *cpu)) && (*os, *cpu) != ("darwin", "x64") {
                 let message = format!(
                     "npm would also install these packages on {os}-{cpu}, which has no archive; add it or assemble fewer platforms"
                 );
