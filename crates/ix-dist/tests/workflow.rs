@@ -184,6 +184,7 @@ fn the_npm_release_publishes_only_a_selected_candidate_of_main() -> Result<(), B
     assert_eq!(input("run", "required"), Some(&json!(true)));
     assert_eq!(input("approval", "required"), Some(&json!(true)));
     assert_eq!(input("publish", "default"), Some(&json!(false)));
+    assert_eq!(input("bootstrap", "default"), Some(&json!(false)));
 
     let jobs = workflow
         .get("jobs")

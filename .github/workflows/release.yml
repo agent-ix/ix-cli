@@ -119,4 +119,5 @@ jobs:
             export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/npmrc"
             printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > "$NPM_CONFIG_USERCONFIG"
           fi
+          unset NPM_TOKEN
           cargo run --locked -p ix-dist --example ix-dist -- publish --dir dist/candidate
