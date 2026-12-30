@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Namespaced access objects of the packaged OpenShell 0.1.9 gateway.
+//! Namespaced access objects of the packaged `OpenShell` 0.1.9 gateway.
 
 use ix_discovery::Namespace;
 use ix_trace_rs::implements;
