@@ -1,6 +1,6 @@
 [package]
 name = "ix"
-version = "1.0.0"
+version = "1.0.1"
 description = "Agent IX command-line host"
 edition.workspace = true
 rust-version.workspace = true
